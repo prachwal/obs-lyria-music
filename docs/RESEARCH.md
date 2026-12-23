@@ -43,3 +43,6 @@ https://www.twitch.tv/p/en/legal/community-guidelines/music/ — zasady publikac
 
 ## Niepotwierdzone / wymagane eksperymenty
 Czas i cena rzeczywistej generacji, rozliczenie błędów, jakość PL wokalu, maksymalne rzeczywiste response bytes, wersja SDK, zachowanie z nieaktywną sceną, restart i MediaInputPlaybackEnded oraz monitoring. Zapisać wyniki PoC w docs/POC.md. Przegląd dokumentacji na 23.12.2026, nie test live.
+
+## Rozliczenie Google Developer Program (wymóg P0)
+Oficjalne informacje: https://developers.google.com/profile/help/benefits — kredyty Gen AI & Cloud obejmują Gemini API/AI Studio; Google AI Pro $10/mies., Ultra 5x $40, Ultra 20x $100. Nie zakładaj konkretnego salda ani osobistego planu; weryfikacja na koncie operatora. Flow Music ma oddzielną pulę: https://support.google.com/googleone/answer/14534406. Nie używamy jej w API. https://ai.google.dev/gemini-api/docs/billing — Prepay wymaga dodatniego opłaconego salda, kwalifikowane kredyty zużywane przed przedpłatą, kredyty powitalne $300 co do zasady nie obejmują Gemini API. Raportowanie kosztu bywa opóźnione; brak potwierdzonego per-request credit-only. Z tego względu #13 wymaga ręcznego PoC rozliczenia, guard fail-closed, rezerwy i zakazu automatycznego fallbacku. Nie gwarantuj zerowego kosztu rzeczywistego.
