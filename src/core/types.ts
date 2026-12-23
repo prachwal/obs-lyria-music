@@ -258,6 +258,15 @@ export interface BudgetRepository {
     now: string
   ): void;
   redateReservation(jobId: string, dayUtc: string, monthUtc: string, now: string): void;
+  authorizeAndRedateDispatch(options: {
+    jobId: string;
+    dayUtc: string;
+    monthUtc: string;
+    maxRequestsPerDay: number;
+    maxDailyUsdCents: number;
+    maxMonthlyUsdCents: number;
+    now: string;
+  }): { allowed: boolean; reasonCode: string; message: string };
 }
 
 export interface OverlayState {

@@ -102,15 +102,19 @@ export function createMcpServer(deps: { service: MusicService; playback: Playbac
 
   server.tool(
     'music_reconcile',
-    'Clear live generation lock after explicit operator reconciliation in Cloud Billing',
+    'Clear live generation lock and optionally resolve an UNCERTAIN reservation after Cloud Billing check',
     {
       confirmReconciled: z.literal(true),
       nextProbeState: z.enum(['VERIFIED', 'FIRST_PROBE_PENDING']).default('VERIFIED'),
+      resolveJobId: z.string().min(1).optional(),
+      resolution: z.enum(['SPENT', 'RELEASED']).optional(),
       note: z.string().max(300).optional()
     },
-    async ({ nextProbeState, note }) =>
+    async ({ nextProbeState, resolveJobId, resolution, note }) =>
       runTool(async () => {
-        service.reconcileLiveLock('mcp-operator', nextProbeState, note);
+        const resolveJob =
+          resolveJobId && resolution ? { jobId: resolveJobId, resolution } : undefined;
+        service.reconcileLiveLock('mcp-operator', nextProbeState, note, resolveJob);
         return service.getHealth();
       })
   );

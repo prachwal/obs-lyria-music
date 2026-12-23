@@ -185,8 +185,15 @@ async function main(): Promise<void> {
       case 'reconcile': {
         const targetState =
           arg === 'FIRST_PROBE_PENDING' ? 'FIRST_PROBE_PENDING' : 'VERIFIED';
-        const note = process.argv.slice(4).join(' ').trim() || undefined;
-        app.service.reconcileLiveLock('cli-operator', targetState, note);
+        const resolveJobId = process.argv[4];
+        const resolutionRaw = process.argv[5];
+        const resolveJob: { jobId: string; resolution: 'SPENT' | 'RELEASED' } | undefined =
+          resolveJobId && (resolutionRaw === 'SPENT' || resolutionRaw === 'RELEASED')
+            ? { jobId: resolveJobId, resolution: resolutionRaw }
+            : undefined;
+        const note =
+          process.argv.slice(resolveJob ? 6 : 4).join(' ').trim() || undefined;
+        app.service.reconcileLiveLock('cli-operator', targetState, note, resolveJob);
         const health = await app.service.getHealth();
         process.stdout.write(`${JSON.stringify(health.billing, null, 2)}\n`);
         break;

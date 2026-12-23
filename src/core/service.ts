@@ -124,8 +124,26 @@ export class MusicService {
     this.logger.error('Live generation locked pending operator reconciliation', { reason });
   }
 
-  reconcileLiveLock(actorId: string, nextProbeState: ProbeState = 'VERIFIED', note?: string): void {
+  reconcileLiveLock(
+    actorId: string,
+    nextProbeState: ProbeState = 'VERIFIED',
+    note?: string,
+    resolveJob?: { jobId: string; resolution: 'SPENT' | 'RELEASED' }
+  ): void {
     const now = this.clock().toISOString();
+    if (resolveJob) {
+      const existing = this.budget.getReservation(resolveJob.jobId);
+      if (existing && existing.status === 'UNCERTAIN') {
+        this.budget.updateReservationStatus(resolveJob.jobId, resolveJob.resolution, now);
+      }
+      const job = this.jobs.getById(resolveJob.jobId);
+      if (job && job.status === 'UNCERTAIN') {
+        this.jobs.transition(job.id, resolveJob.resolution === 'SPENT' ? 'FAILED' : 'CANCELLED', {
+          note: `Reconciled as ${resolveJob.resolution} by ${actorId}${note ? `: ${note}` : ''}`,
+          now
+        });
+      }
+    }
     this.jobs.setSetting('live_lock_reason', '');
     this.jobs.setSetting('probe_state', nextProbeState);
     this.jobs.setSetting('last_reconciled_at', now);
@@ -133,20 +151,32 @@ export class MusicService {
     this.logger.info('Live generation lock reconciled by operator', {
       actorId,
       nextProbeState,
+      resolvedJobId: resolveJob?.jobId ?? null,
+      resolution: resolveJob?.resolution ?? null,
       note
     });
   }
 
-  recoverAfterRestart(): {
+  recoverAfterRestart(options?: { activeLeaseMs?: number }): {
     paused: boolean;
     uncertainJobs: string[];
+    skippedActiveJobs: string[];
     readyJobs: number;
     queuedJobs: number;
   } {
-    const now = this.clock().toISOString();
+    const nowDate = this.clock();
+    const now = nowDate.toISOString();
+    const activeLeaseMs = options?.activeLeaseMs ?? 360_000;
     const uncertainJobs: string[] = [];
+    const skippedActiveJobs: string[] = [];
 
     for (const job of this.jobs.list({ statuses: ['GENERATING'], limit: 50 })) {
+      const ageMs = nowDate.getTime() - Date.parse(job.updatedAt);
+      // Do not falsely interrupt a job currently held by an active worker within its lease window.
+      if (this.generating || (activeLeaseMs > 0 && !Number.isNaN(ageMs) && ageMs < activeLeaseMs)) {
+        skippedActiveJobs.push(job.id);
+        continue;
+      }
       this.jobs.transition(job.id, 'UNCERTAIN', {
         errorCode: 'RESTART_INTERRUPTED',
         note: 'Interrupted during generation; manual billing check required.',
@@ -160,6 +190,11 @@ export class MusicService {
     }
 
     for (const job of this.jobs.list({ statuses: ['STARTING', 'PLAYING'], limit: 50 })) {
+      const ageMs = nowDate.getTime() - Date.parse(job.updatedAt);
+      if (this.playing || (activeLeaseMs > 0 && !Number.isNaN(ageMs) && ageMs < activeLeaseMs)) {
+        skippedActiveJobs.push(job.id);
+        continue;
+      }
       this.jobs.transition(job.id, 'PAUSED', {
         errorCode: 'RESTART_INTERRUPTED',
         note: 'Playback interrupted by restart; awaiting operator resume.',
@@ -178,11 +213,12 @@ export class MusicService {
     this.logger.info('Recovery complete', {
       paused: this.paused,
       uncertainCount: uncertainJobs.length,
+      skippedActiveCount: skippedActiveJobs.length,
       readyJobs,
       queuedJobs
     });
 
-    return { paused: this.paused, uncertainJobs, readyJobs, queuedJobs };
+    return { paused: this.paused, uncertainJobs, skippedActiveJobs, readyJobs, queuedJobs };
   }
 
   async handleCommand(envelope: CommandEnvelope): Promise<CommandResult> {
@@ -409,14 +445,30 @@ export class MusicService {
             { status: 403 }
           );
         }
-        // Assign reservation to actual dispatch billing period (UTC day/month).
+        // Atomically verify dispatch-period limits and redate reservation inside one BEGIN IMMEDIATE txn.
         const dispatchNow = this.clock();
-        this.budget.redateReservation(
-          claimed.id,
-          utcDayKey(dispatchNow),
-          utcMonthKey(dispatchNow),
-          dispatchNow.toISOString()
-        );
+        const atomicDispatch = this.budget.authorizeAndRedateDispatch({
+          jobId: claimed.id,
+          dayUtc: utcDayKey(dispatchNow),
+          monthUtc: utcMonthKey(dispatchNow),
+          maxRequestsPerDay: Math.min(
+            this.config.billing.maxRequestsPerDay,
+            this.config.queue.maxRequestsPerDay
+          ),
+          maxDailyUsdCents: Math.min(
+            this.config.billing.maxDailyUsdCents,
+            this.config.queue.maxDailyUsdCents
+          ),
+          maxMonthlyUsdCents: this.config.billing.maxMonthlyUsdCents,
+          now: dispatchNow.toISOString()
+        });
+        if (!atomicDispatch.allowed) {
+          throw new AppError(
+            atomicDispatch.reasonCode as AppError['code'],
+            atomicDispatch.message,
+            { status: 403 }
+          );
+        }
         providerToUse = this.liveProvider;
         dispatchedToPaidProvider = true;
       }

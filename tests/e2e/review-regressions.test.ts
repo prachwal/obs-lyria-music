@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockObsAdapter } from '../../src/adapters/obs/mock-obs-adapter.js';
 import { BillingGuard, hashKeyFingerprint } from '../../src/core/billing-guard.js';
@@ -476,20 +477,19 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
 
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 
-    const sqliteModuleUrl = new URL(
-      `file://${resolve('dist/storage/sqlite-store.js').replace(/\\/g, '/')}`
-    ).href;
+    const sqliteModuleUrl = pathToFileURL(resolve('dist/storage/sqlite-store.js')).href;
     const workerCode = `
       import { SqliteStore } from ${JSON.stringify(sqliteModuleUrl)};
       const store = new SqliteStore(${JSON.stringify(dbPath)});
       const attemptId = 'att_' + process.argv[1];
       let claimed = null;
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 8; i++) {
         try {
           claimed = store.claimQueuedJob({ attemptId, now: ${JSON.stringify(now)} });
           break;
-        } catch {
-          await new Promise(r => setTimeout(r, 15));
+        } catch (err) {
+          if (i === 7) throw err;
+          await new Promise(r => setTimeout(r, 25));
         }
       }
       store.close();
@@ -502,18 +502,62 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
           stdio: ['ignore', 'pipe', 'pipe']
         });
         let out = '';
+        let errOut = '';
         child.stdout.on('data', (chunk) => {
           out += String(chunk);
         });
+        child.stderr.on('data', (chunk) => {
+          errOut += String(chunk);
+        });
         child.on('error', rej);
         child.on('close', (code) => {
-          if (code !== 0) rej(new Error(`Worker ${id} exited ${code}`));
-          else res(JSON.parse(out) as { claimedId: string | null });
+          if (code !== 0) {
+            rej(new Error(`Worker ${id} exited ${code}: ${errOut.trim()}`));
+          } else {
+            res(JSON.parse(out) as { claimedId: string | null });
+          }
         });
       });
 
     const [r1, r2] = await Promise.all([runWorker('1'), runWorker('2')]);
     const winners = [r1.claimedId, r2.claimedId].filter(Boolean);
     expect(winners).toHaveLength(1);
+  });
+
+  it('skips fresh active jobs in recoverAfterRestart and resolves UNCERTAIN reservation on reconcile', async () => {
+    const nowRef = { current: new Date('2026-12-23T12:00:00.000Z') };
+    const { service, store } = setup({ nowRef });
+
+    const enq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'active lease job',
+      mode: 'vocal',
+      live: true
+    });
+    const jobId = enq.job!.id;
+    store.claimQueuedJob({ jobId, attemptId: 'att_live', now: nowRef.current.toISOString() });
+
+    // Fresh GENERATING job within lease window MUST NOT be interrupted
+    const freshRecovery = service.recoverAfterRestart({ activeLeaseMs: 360_000 });
+    expect(freshRecovery.uncertainJobs).toHaveLength(0);
+    expect(freshRecovery.skippedActiveJobs).toContain(jobId);
+    expect(store.getById(jobId)?.status).toBe('GENERATING');
+
+    // Once stale, recovery marks it UNCERTAIN and locks live generation
+    nowRef.current = new Date('2026-12-23T12:15:00.000Z');
+    const staleRecovery = service.recoverAfterRestart({ activeLeaseMs: 360_000 });
+    expect(staleRecovery.uncertainJobs).toContain(jobId);
+    expect(store.getReservation(jobId)?.status).toBe('UNCERTAIN');
+
+    // Explicit reconcile resolves both the lock AND the UNCERTAIN reservation
+    service.reconcileLiveLock('owner', 'VERIFIED', 'Checked Cloud Billing', {
+      jobId,
+      resolution: 'SPENT'
+    });
+    expect(service.getLiveLockReason()).toBeNull();
+    expect(store.getReservation(jobId)?.status).toBe('SPENT');
+    expect(store.getById(jobId)?.status).toBe('FAILED');
   });
 });

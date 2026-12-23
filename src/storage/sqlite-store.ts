@@ -25,6 +25,7 @@ export class SqliteStore implements JobRepository, BudgetRepository {
       mkdirSync(dirname(databasePath), { recursive: true });
     }
     this.db = new DatabaseSync(databasePath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
@@ -526,6 +527,97 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         'UPDATE budget_reservations SET dayUtc = ?, monthUtc = ?, updatedAt = ? WHERE jobId = ?'
       )
       .run(dayUtc, monthUtc, now, jobId);
+  }
+
+  authorizeAndRedateDispatch(options: {
+    jobId: string;
+    dayUtc: string;
+    monthUtc: string;
+    maxRequestsPerDay: number;
+    maxDailyUsdCents: number;
+    maxMonthlyUsdCents: number;
+    now: string;
+  }): { allowed: boolean; reasonCode: string; message: string } {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const lockReason = this.getSetting('live_lock_reason');
+      if (lockReason && lockReason.length > 0) {
+        this.db.exec('COMMIT;');
+        return {
+          allowed: false,
+          reasonCode: 'BILLING_BLOCKED',
+          message: `Live worker is locked: ${lockReason}`
+        };
+      }
+      if (this.getSetting('probe_state') === 'RECONCILIATION_REQUIRED') {
+        this.db.exec('COMMIT;');
+        return {
+          allowed: false,
+          reasonCode: 'BILLING_BLOCKED',
+          message: 'Reconciliation required before dispatching live job.'
+        };
+      }
+
+      const reservation = this.getReservation(options.jobId);
+      if (!reservation || reservation.status !== 'RESERVED') {
+        this.db.exec('COMMIT;');
+        return {
+          allowed: false,
+          reasonCode: 'BILLING_BLOCKED',
+          message: 'Missing valid RESERVED budget entry.'
+        };
+      }
+
+      const summary = this.getSummary(options.dayUtc, options.monthUtc);
+      const ownDaily = reservation.dayUtc === options.dayUtc ? reservation.amountUsdCents : 0;
+      const ownMonthly = reservation.monthUtc === options.monthUtc ? reservation.amountUsdCents : 0;
+      const effectiveDailyRequests = ownDaily > 0 ? Math.max(0, summary.dailyRequests - 1) : summary.dailyRequests;
+      const dailyTotal = Math.max(
+        0,
+        summary.dailyReservedUsdCents + summary.dailySpentUsdCents + summary.dailyUncertainUsdCents - ownDaily
+      );
+      const monthlyTotal = Math.max(
+        0,
+        summary.monthlyReservedUsdCents + summary.monthlySpentUsdCents + summary.monthlyUncertainUsdCents - ownMonthly
+      );
+
+      if (effectiveDailyRequests + 1 > options.maxRequestsPerDay) {
+        this.db.exec('COMMIT;');
+        return {
+          allowed: false,
+          reasonCode: 'DAILY_LIMIT_EXCEEDED',
+          message: `Daily request limit reached at dispatch (${effectiveDailyRequests}/${options.maxRequestsPerDay}).`
+        };
+      }
+      if (dailyTotal + reservation.amountUsdCents > options.maxDailyUsdCents) {
+        this.db.exec('COMMIT;');
+        return {
+          allowed: false,
+          reasonCode: 'DAILY_LIMIT_EXCEEDED',
+          message: `Daily budget exceeded at dispatch (${dailyTotal + reservation.amountUsdCents}/${options.maxDailyUsdCents}).`
+        };
+      }
+      if (monthlyTotal + reservation.amountUsdCents > options.maxMonthlyUsdCents) {
+        this.db.exec('COMMIT;');
+        return {
+          allowed: false,
+          reasonCode: 'MONTHLY_LIMIT_EXCEEDED',
+          message: `Monthly budget exceeded at dispatch (${monthlyTotal + reservation.amountUsdCents}/${options.maxMonthlyUsdCents}).`
+        };
+      }
+
+      this.db
+        .prepare(
+          'UPDATE budget_reservations SET dayUtc = ?, monthUtc = ?, updatedAt = ? WHERE jobId = ?'
+        )
+        .run(options.dayUtc, options.monthUtc, options.now, options.jobId);
+
+      this.db.exec('COMMIT;');
+      return { allowed: true, reasonCode: 'CREDIT_CONFIRMED', message: 'Authorized and redated.' };
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
   }
 }
 
