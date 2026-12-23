@@ -1,0 +1,474 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { AppError } from '../core/errors.js';
+import { assertTransition } from '../core/state-machine.js';
+import type {
+  BudgetRepository,
+  BudgetReservationRecord,
+  BudgetReservationStatus,
+  BudgetSummary,
+  EnqueueJobInput,
+  JobEventRecord,
+  JobRecord,
+  JobRepository,
+  JobStatus
+} from '../core/types.js';
+
+const SCHEMA_VERSION = '1';
+
+export class SqliteStore implements JobRepository, BudgetRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(databasePath: string) {
+    if (databasePath !== ':memory:') {
+      mkdirSync(dirname(databasePath), { recursive: true });
+    }
+    this.db = new DatabaseSync(databasePath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.migrate();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        dedupKey TEXT UNIQUE NOT NULL,
+        source TEXT NOT NULL,
+        actorId TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        status TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        updatedAt TEXT NOT NULL,
+        attemptId TEXT,
+        providerInteractionId TEXT,
+        errorCode TEXT,
+        durationMs INTEGER,
+        path TEXT,
+        sha256 TEXT,
+        mime TEXT,
+        sizeBytes INTEGER,
+        lyrics TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_createdAt ON jobs(status, createdAt);
+      CREATE INDEX IF NOT EXISTS idx_jobs_actor_createdAt ON jobs(actorId, createdAt);
+
+      CREATE TABLE IF NOT EXISTS budget_reservations (
+        jobId TEXT PRIMARY KEY,
+        dayUtc TEXT NOT NULL,
+        monthUtc TEXT NOT NULL,
+        amountUsdCents INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        createdAt TEXT NOT NULL,
+        updatedAt TEXT NOT NULL,
+        FOREIGN KEY (jobId) REFERENCES jobs(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_budget_dayUtc ON budget_reservations(dayUtc, status);
+      CREATE INDEX IF NOT EXISTS idx_budget_monthUtc ON budget_reservations(monthUtc, status);
+
+      CREATE TABLE IF NOT EXISTS job_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        jobId TEXT NOT NULL,
+        fromState TEXT,
+        toState TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        errorCode TEXT,
+        note TEXT,
+        FOREIGN KEY (jobId) REFERENCES jobs(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_job_events_jobId ON job_events(jobId, id);
+    `);
+
+    this.setSetting('schema_version', SCHEMA_VERSION);
+  }
+
+  enqueueWithBudget(input: EnqueueJobInput): JobRecord {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.getByDedupKey(input.dedupKey);
+      if (existing) {
+        throw new AppError('DUPLICATE_EVENT', `Event already processed for job ${existing.id}`, {
+          status: 409,
+          details: { jobId: existing.id }
+        });
+      }
+
+      const pendingCount = this.countByStatuses([
+        'QUEUED',
+        'GENERATING',
+        'VALIDATING',
+        'READY',
+        'STARTING'
+      ]);
+      if (pendingCount >= input.maxPending) {
+        throw new AppError(
+          'QUEUE_FULL',
+          `Kolejka jest pełna (${pendingCount}/${input.maxPending}). Spróbuj ponownie za chwilę.`,
+          { status: 429 }
+        );
+      }
+
+      if (input.reserveBudget) {
+        const summary = this.getSummary(input.dayUtc, input.monthUtc);
+        const dailyTotal =
+          summary.dailyReservedUsdCents + summary.dailySpentUsdCents + summary.dailyUncertainUsdCents;
+        const monthlyTotal =
+          summary.monthlyReservedUsdCents +
+          summary.monthlySpentUsdCents +
+          summary.monthlyUncertainUsdCents;
+
+        if (summary.dailyRequests + 1 > input.maxRequestsPerDay) {
+          throw new AppError(
+            'DAILY_LIMIT_EXCEEDED',
+            `Dzienny limit zapytań został osiągnięty (${summary.dailyRequests}/${input.maxRequestsPerDay}).`,
+            { status: 429 }
+          );
+        }
+        if (dailyTotal + input.amountUsdCents > input.maxDailyUsdCents) {
+          throw new AppError(
+            'DAILY_LIMIT_EXCEEDED',
+            `Dzienny budżet został osiągnięty (${dailyTotal + input.amountUsdCents}/${input.maxDailyUsdCents} centów USD).`,
+            { status: 429 }
+          );
+        }
+        if (monthlyTotal + input.amountUsdCents > input.maxMonthlyUsdCents) {
+          throw new AppError(
+            'MONTHLY_LIMIT_EXCEEDED',
+            `Miesięczny budżet został osiągnięty (${monthlyTotal + input.amountUsdCents}/${input.maxMonthlyUsdCents} centów USD).`,
+            { status: 429 }
+          );
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO jobs (
+            id, dedupKey, source, actorId, prompt, mode, model, status, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`
+        )
+        .run(
+          input.id,
+          input.dedupKey,
+          input.source,
+          input.actorId,
+          input.prompt,
+          input.mode,
+          input.model,
+          input.now,
+          input.now
+        );
+
+      if (input.reserveBudget) {
+        this.db
+          .prepare(
+            `INSERT INTO budget_reservations (
+              jobId, dayUtc, monthUtc, amountUsdCents, status, createdAt, updatedAt
+            ) VALUES (?, ?, ?, ?, 'RESERVED', ?, ?)`
+          )
+          .run(input.id, input.dayUtc, input.monthUtc, input.amountUsdCents, input.now, input.now);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, NULL, 'QUEUED', ?, NULL, ?)`
+        )
+        .run(input.id, input.now, input.reserveBudget ? 'budget_reserved' : 'mock_enqueued');
+
+      this.db.exec('COMMIT;');
+      const created = this.getById(input.id);
+      if (!created) {
+        throw new Error('Failed to load newly enqueued job');
+      }
+      return created;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  getById(id: string): JobRecord | null {
+    const row = this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapJobRow(row) : null;
+  }
+
+  getByDedupKey(dedupKey: string): JobRecord | null {
+    const row = this.db.prepare('SELECT * FROM jobs WHERE dedupKey = ?').get(dedupKey) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? mapJobRow(row) : null;
+  }
+
+  list(options?: { statuses?: JobStatus[]; limit?: number }): JobRecord[] {
+    const limit = options?.limit ?? 50;
+    if (options?.statuses && options.statuses.length > 0) {
+      const placeholders = options.statuses.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT * FROM jobs WHERE status IN (${placeholders}) ORDER BY createdAt ASC LIMIT ?`)
+        .all(...options.statuses, limit) as Record<string, unknown>[];
+      return rows.map(mapJobRow);
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM jobs ORDER BY createdAt DESC LIMIT ?')
+      .all(limit) as Record<string, unknown>[];
+    return rows.map(mapJobRow);
+  }
+
+  transition(
+    jobId: string,
+    toState: JobStatus,
+    options?: {
+      errorCode?: string | null;
+      note?: string | null;
+      attemptId?: string | null;
+      providerInteractionId?: string | null;
+      durationMs?: number | null;
+      path?: string | null;
+      sha256?: string | null;
+      mime?: string | null;
+      sizeBytes?: number | null;
+      lyrics?: string | null;
+      now?: string;
+    }
+  ): JobRecord {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const current = this.getById(jobId);
+      if (!current) {
+        throw new AppError('JOB_NOT_FOUND', `Job not found: ${jobId}`, { status: 404 });
+      }
+      assertTransition(current.status, toState, jobId);
+
+      const now = options?.now ?? new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE jobs SET
+            status = ?,
+            updatedAt = ?,
+            errorCode = ?,
+            attemptId = ?,
+            providerInteractionId = ?,
+            durationMs = ?,
+            path = ?,
+            sha256 = ?,
+            mime = ?,
+            sizeBytes = ?,
+            lyrics = ?
+          WHERE id = ?`
+        )
+        .run(
+          toState,
+          now,
+          options?.errorCode !== undefined ? options.errorCode : current.errorCode,
+          options?.attemptId !== undefined ? options.attemptId : current.attemptId,
+          options?.providerInteractionId !== undefined
+            ? options.providerInteractionId
+            : current.providerInteractionId,
+          options?.durationMs !== undefined ? options.durationMs : current.durationMs,
+          options?.path !== undefined ? options.path : current.path,
+          options?.sha256 !== undefined ? options.sha256 : current.sha256,
+          options?.mime !== undefined ? options.mime : current.mime,
+          options?.sizeBytes !== undefined ? options.sizeBytes : current.sizeBytes,
+          options?.lyrics !== undefined ? options.lyrics : current.lyrics,
+          jobId
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(jobId, current.status, toState, now, options?.errorCode ?? null, options?.note ?? null);
+
+      this.db.exec('COMMIT;');
+      const updated = this.getById(jobId);
+      if (!updated) {
+        throw new Error('Failed to load updated job');
+      }
+      return updated;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  getEvents(jobId: string): JobEventRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM job_events WHERE jobId = ? ORDER BY id ASC')
+      .all(jobId) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: Number(row.id),
+      jobId: String(row.jobId),
+      fromState: row.fromState ? (String(row.fromState) as JobStatus) : null,
+      toState: String(row.toState) as JobStatus,
+      timestamp: String(row.timestamp),
+      errorCode: row.errorCode ? String(row.errorCode) : null,
+      note: row.note ? String(row.note) : null
+    }));
+  }
+
+  countByStatuses(statuses: JobStatus[]): number {
+    if (statuses.length === 0) return 0;
+    const placeholders = statuses.map(() => '?').join(', ');
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM jobs WHERE status IN (${placeholders})`)
+      .get(...statuses) as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  getLastActorRequestTime(actorId: string): string | null {
+    const row = this.db
+      .prepare('SELECT createdAt FROM jobs WHERE actorId = ? ORDER BY createdAt DESC LIMIT 1')
+      .get(actorId) as { createdAt: string } | undefined;
+    return row ? row.createdAt : null;
+  }
+
+  getExpiredAudioJobs(cutoffIso: string): JobRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE path IS NOT NULL
+           AND updatedAt < ?
+           AND status IN ('COMPLETED', 'FAILED', 'CANCELLED', 'REJECTED')`
+      )
+      .all(cutoffIso) as Record<string, unknown>[];
+    return rows.map(mapJobRow);
+  }
+
+  clearAudioPath(jobId: string, now: string): void {
+    this.db
+      .prepare('UPDATE jobs SET path = NULL, updatedAt = ? WHERE id = ?')
+      .run(now, jobId);
+  }
+
+  getSetting(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row ? row.value : null;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .run(key, value);
+  }
+
+  getSummary(dayUtc: string, monthUtc: string): BudgetSummary {
+    const dailyRows = this.db
+      .prepare(
+        `SELECT status, COUNT(*) AS cnt, COALESCE(SUM(amountUsdCents), 0) AS total
+         FROM budget_reservations WHERE dayUtc = ? GROUP BY status`
+      )
+      .all(dayUtc) as Array<{ status: BudgetReservationStatus; cnt: number; total: number }>;
+
+    const monthlyRows = this.db
+      .prepare(
+        `SELECT status, COALESCE(SUM(amountUsdCents), 0) AS total
+         FROM budget_reservations WHERE monthUtc = ? GROUP BY status`
+      )
+      .all(monthUtc) as Array<{ status: BudgetReservationStatus; total: number }>;
+
+    let dailyRequests = 0;
+    let dailyReservedUsdCents = 0;
+    let dailySpentUsdCents = 0;
+    let dailyUncertainUsdCents = 0;
+
+    for (const row of dailyRows) {
+      if (row.status !== 'RELEASED') {
+        dailyRequests += Number(row.cnt);
+      }
+      if (row.status === 'RESERVED') dailyReservedUsdCents += Number(row.total);
+      if (row.status === 'SPENT') dailySpentUsdCents += Number(row.total);
+      if (row.status === 'UNCERTAIN') dailyUncertainUsdCents += Number(row.total);
+    }
+
+    let monthlyReservedUsdCents = 0;
+    let monthlySpentUsdCents = 0;
+    let monthlyUncertainUsdCents = 0;
+
+    for (const row of monthlyRows) {
+      if (row.status === 'RESERVED') monthlyReservedUsdCents += Number(row.total);
+      if (row.status === 'SPENT') monthlySpentUsdCents += Number(row.total);
+      if (row.status === 'UNCERTAIN') monthlyUncertainUsdCents += Number(row.total);
+    }
+
+    return {
+      dayUtc,
+      monthUtc,
+      dailyRequests,
+      dailyReservedUsdCents,
+      dailySpentUsdCents,
+      dailyUncertainUsdCents,
+      monthlyReservedUsdCents,
+      monthlySpentUsdCents,
+      monthlyUncertainUsdCents
+    };
+  }
+
+  getReservation(jobId: string): BudgetReservationRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM budget_reservations WHERE jobId = ?')
+      .get(jobId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      jobId: String(row.jobId),
+      dayUtc: String(row.dayUtc),
+      monthUtc: String(row.monthUtc),
+      amountUsdCents: Number(row.amountUsdCents),
+      status: String(row.status) as BudgetReservationStatus,
+      createdAt: String(row.createdAt),
+      updatedAt: String(row.updatedAt)
+    };
+  }
+
+  updateReservationStatus(jobId: string, status: BudgetReservationStatus, now: string): void {
+    this.db
+      .prepare('UPDATE budget_reservations SET status = ?, updatedAt = ? WHERE jobId = ?')
+      .run(status, now, jobId);
+  }
+}
+
+function mapJobRow(row: Record<string, unknown>): JobRecord {
+  return {
+    id: String(row.id),
+    dedupKey: String(row.dedupKey),
+    source: String(row.source) as JobRecord['source'],
+    actorId: String(row.actorId),
+    prompt: String(row.prompt),
+    mode: String(row.mode) as JobRecord['mode'],
+    model: String(row.model),
+    status: String(row.status) as JobStatus,
+    createdAt: String(row.createdAt),
+    updatedAt: String(row.updatedAt),
+    attemptId: row.attemptId ? String(row.attemptId) : null,
+    providerInteractionId: row.providerInteractionId ? String(row.providerInteractionId) : null,
+    errorCode: row.errorCode ? String(row.errorCode) : null,
+    durationMs: row.durationMs !== null && row.durationMs !== undefined ? Number(row.durationMs) : null,
+    path: row.path ? String(row.path) : null,
+    sha256: row.sha256 ? String(row.sha256) : null,
+    mime: row.mime ? String(row.mime) : null,
+    sizeBytes: row.sizeBytes !== null && row.sizeBytes !== undefined ? Number(row.sizeBytes) : null,
+    lyrics: row.lyrics ? String(row.lyrics) : null
+  };
+}

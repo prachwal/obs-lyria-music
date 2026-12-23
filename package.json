@@ -1,0 +1,37 @@
+{
+  "name": "obs-lyria-music",
+  "version": "0.1.0",
+  "description": "Local companion agent connecting Twitch chat, Google Lyria 4, and OBS Studio WebSocket 5 with MCP-first diagnostics and fail-closed BillingGuard.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "obs-lyria-music": "./dist/cli/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:contract": "vitest run tests/contract",
+    "test:e2e": "vitest run tests/e2e",
+    "doctor": "node dist/cli/index.js doctor",
+    "status": "node dist/cli/index.js status",
+    "start": "node dist/cli/index.js start",
+    "mcp": "node dist/cli/index.js mcp",
+    "test-play": "node dist/cli/index.js test-play"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "obs-websocket-js": "^5.0.6",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

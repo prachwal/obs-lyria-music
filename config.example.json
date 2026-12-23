@@ -12,13 +12,33 @@
     "maxAudioDurationSec": 310,
     "costPerRequestUsdCents": 10
   },
+  "billing": {
+    "policy": "credit-only",
+    "failClosed": true,
+    "maxDailyUsdCents": 100,
+    "maxMonthlyUsdCents": 1000,
+    "maxRequestsPerDay": 10,
+    "confirmationFile": "./data/billing-confirmation.json",
+    "confirmationTtlHours": 24,
+    "requireProjectBinding": true
+  },
   "obs": {
     "inputName": "AI Music",
+    "iconSceneItemName": "AI Music Icon",
+    "overlaySceneItemName": "AI Music Overlay",
     "autoPlay": true,
     "autoResumeAfterRestart": false,
     "startTimeoutMs": 10000,
     "pollIntervalMs": 1000,
     "volumeDb": null
+  },
+  "overlay": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 4460,
+    "iconPath": "./assets/ai-music-icon.png",
+    "htmlPath": "./assets/overlay.html",
+    "showOnlyWhenPlaying": false
   },
   "twitch": {
     "enabled": false,
