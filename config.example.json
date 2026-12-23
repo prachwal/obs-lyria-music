@@ -53,5 +53,19 @@
     "logLevel": "info",
     "redactPrompts": true,
     "mcpTransport": "stdio"
+  },
+  "billing": {
+    "requireDeveloperCredits": true,
+    "allowUnverifiedLive": false,
+    "allowCashFallback": false,
+    "allowAutoTopUp": false,
+    "creditConfirmationTtlMinutes": 60,
+    "confirmedCreditUsdCents": null,
+    "creditObservedAt": null,
+    "creditExpiresAt": null,
+    "maxMonthlyUsdCents": 1000,
+    "requireFirstProbeReconciliation": true,
+    "firstProbeMaxUsdCents": 10,
+    "pauseOnUncertainCharge": true
   }
 }
