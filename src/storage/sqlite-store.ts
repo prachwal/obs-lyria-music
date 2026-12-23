@@ -12,10 +12,11 @@ import type {
   JobEventRecord,
   JobRecord,
   JobRepository,
-  JobStatus
+  JobStatus,
+  ProbeState
 } from '../core/types.js';
 
-const SCHEMA_VERSION = '2';
+const SCHEMA_VERSION = '3';
 
 export class SqliteStore implements JobRepository, BudgetRepository {
   private readonly db: DatabaseSync;
@@ -55,6 +56,9 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         createdAt TEXT NOT NULL,
         updatedAt TEXT NOT NULL,
         attemptId TEXT,
+        workerId TEXT,
+        leaseExpiresAt TEXT,
+        fencingToken INTEGER NOT NULL DEFAULT 0,
         providerInteractionId TEXT,
         errorCode TEXT,
         durationMs INTEGER,
@@ -96,10 +100,20 @@ export class SqliteStore implements JobRepository, BudgetRepository {
       CREATE INDEX IF NOT EXISTS idx_job_events_jobId ON job_events(jobId, id);
     `);
 
-    // Safe migration for v1 databases: existing jobs without executionMode default to 'mock'.
+    // Safe migration for v1/v2 databases.
     const cols = this.db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === 'executionMode')) {
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has('executionMode')) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN executionMode TEXT NOT NULL DEFAULT 'mock';");
+    }
+    if (!colNames.has('workerId')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN workerId TEXT;');
+    }
+    if (!colNames.has('leaseExpiresAt')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN leaseExpiresAt TEXT;');
+    }
+    if (!colNames.has('fencingToken')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN fencingToken INTEGER NOT NULL DEFAULT 0;');
     }
 
     this.setSetting('schema_version', SCHEMA_VERSION);
@@ -318,7 +332,13 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     }
   }
 
-  claimQueuedJob(options: { jobId?: string; attemptId: string; now: string }): JobRecord | null {
+  claimQueuedJob(options: {
+    jobId?: string;
+    attemptId: string;
+    workerId?: string;
+    leaseExpiresAt?: string;
+    now: string;
+  }): JobRecord | null {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       // Global single-worker lock across all processes sharing this SQLite database.
@@ -363,19 +383,137 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         return null;
       }
       const id = String(row.id);
+      const currentFence = Number(this.getSetting('next_fencing_token') ?? '0') + 1;
+      this.setSetting('next_fencing_token', String(currentFence));
+      const workerId = options.workerId ?? `worker_${options.attemptId}`;
+      const leaseExpiresAt =
+        options.leaseExpiresAt ?? new Date(Date.parse(options.now) + 45_000).toISOString();
+
       this.db
         .prepare(
-          "UPDATE jobs SET status = 'GENERATING', attemptId = ?, updatedAt = ? WHERE id = ? AND status = 'QUEUED'"
+          `UPDATE jobs
+             SET status = 'GENERATING',
+                 attemptId = ?,
+                 workerId = ?,
+                 leaseExpiresAt = ?,
+                 fencingToken = ?,
+                 updatedAt = ?
+           WHERE id = ? AND status = 'QUEUED'`
         )
-        .run(options.attemptId, options.now, id);
+        .run(options.attemptId, workerId, leaseExpiresAt, currentFence, options.now, id);
       this.db
         .prepare(
           `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
-           VALUES (?, 'QUEUED', 'GENERATING', ?, NULL, 'claimed')`
+           VALUES (?, 'QUEUED', 'GENERATING', ?, NULL, ?)`
         )
-        .run(id, options.now);
+        .run(id, options.now, `claimed:${workerId}:fence=${currentFence}`);
       this.db.exec('COMMIT;');
       return this.getById(id);
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  renewJobLease(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    leaseExpiresAt: string;
+    now: string;
+  }): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE jobs
+            SET leaseExpiresAt = ?, updatedAt = ?
+          WHERE id = ?
+            AND workerId = ?
+            AND fencingToken = ?
+            AND status IN ('GENERATING', 'VALIDATING')`
+      )
+      .run(
+        options.leaseExpiresAt,
+        options.now,
+        options.jobId,
+        options.workerId,
+        options.fencingToken
+      );
+    return Number(result.changes) === 1;
+  }
+
+  listUncertainReservations(): BudgetReservationRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM budget_reservations WHERE status = 'UNCERTAIN' ORDER BY createdAt ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      jobId: String(row.jobId),
+      dayUtc: String(row.dayUtc),
+      monthUtc: String(row.monthUtc),
+      amountUsdCents: Number(row.amountUsdCents),
+      status: String(row.status) as BudgetReservationStatus,
+      createdAt: String(row.createdAt),
+      updatedAt: String(row.updatedAt)
+    }));
+  }
+
+  reconcileTransaction(options: {
+    actorId: string;
+    nextProbeState: ProbeState;
+    now: string;
+    note?: string;
+    resolveJob?: { jobId: string; resolution: 'SPENT' | 'RELEASED' };
+  }): { unlocked: boolean; remainingUncertain: number; reason?: string } {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (options.resolveJob) {
+        const res = this.getReservation(options.resolveJob.jobId);
+        if (res && res.status === 'UNCERTAIN') {
+          this.db
+            .prepare('UPDATE budget_reservations SET status = ?, updatedAt = ? WHERE jobId = ?')
+            .run(options.resolveJob.resolution, options.now, options.resolveJob.jobId);
+        }
+        const job = this.getById(options.resolveJob.jobId);
+        if (job && job.status === 'UNCERTAIN') {
+          const toState: JobStatus = options.resolveJob.resolution === 'SPENT' ? 'FAILED' : 'CANCELLED';
+          this.db
+            .prepare('UPDATE jobs SET status = ?, updatedAt = ? WHERE id = ?')
+            .run(toState, options.now, job.id);
+          this.db
+            .prepare(
+              `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+               VALUES (?, 'UNCERTAIN', ?, ?, NULL, ?)`
+            )
+            .run(
+              job.id,
+              toState,
+              options.now,
+              `Reconciled as ${options.resolveJob.resolution} by ${options.actorId}${options.note ? `: ${options.note}` : ''}`
+            );
+        }
+      }
+
+      const remainingRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM budget_reservations WHERE status = 'UNCERTAIN'")
+        .get() as { cnt: number };
+      const remainingUncertain = Number(remainingRow.cnt);
+
+      if (remainingUncertain > 0) {
+        // Keep live locked until EVERY uncertain reservation is explicitly reconciled.
+        this.setSetting('probe_state', 'RECONCILIATION_REQUIRED');
+        this.db.exec('COMMIT;');
+        return {
+          unlocked: false,
+          remainingUncertain,
+          reason: `${remainingUncertain} UNCERTAIN reservation(s) remain unresolved.`
+        };
+      }
+
+      this.setSetting('live_lock_reason', '');
+      this.setSetting('probe_state', options.nextProbeState);
+      this.setSetting('last_reconciled_at', options.now);
+      this.setSetting('last_reconciled_by', options.actorId);
+      this.db.exec('COMMIT;');
+      return { unlocked: true, remainingUncertain: 0 };
     } catch (error) {
       this.db.exec('ROLLBACK;');
       throw error;
@@ -635,6 +773,9 @@ function mapJobRow(row: Record<string, unknown>): JobRecord {
     createdAt: String(row.createdAt),
     updatedAt: String(row.updatedAt),
     attemptId: row.attemptId ? String(row.attemptId) : null,
+    workerId: row.workerId ? String(row.workerId) : null,
+    leaseExpiresAt: row.leaseExpiresAt ? String(row.leaseExpiresAt) : null,
+    fencingToken: row.fencingToken !== null && row.fencingToken !== undefined ? Number(row.fencingToken) : 0,
     providerInteractionId: row.providerInteractionId ? String(row.providerInteractionId) : null,
     errorCode: row.errorCode ? String(row.errorCode) : null,
     durationMs: row.durationMs !== null && row.durationMs !== undefined ? Number(row.durationMs) : null,

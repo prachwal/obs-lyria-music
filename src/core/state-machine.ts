@@ -4,7 +4,7 @@ import type { JobStatus } from './types.js';
 export const ALLOWED_TRANSITIONS: Readonly<Record<JobStatus, ReadonlySet<JobStatus>>> = {
   QUEUED: new Set<JobStatus>(['GENERATING', 'CANCELLED', 'REJECTED', 'FAILED', 'PAUSED']),
   GENERATING: new Set<JobStatus>(['VALIDATING', 'FAILED', 'UNCERTAIN', 'CANCELLED']),
-  VALIDATING: new Set<JobStatus>(['READY', 'FAILED', 'CANCELLED']),
+  VALIDATING: new Set<JobStatus>(['READY', 'FAILED', 'UNCERTAIN', 'CANCELLED']),
   READY: new Set<JobStatus>(['STARTING', 'PAUSED', 'CANCELLED', 'FAILED']),
   STARTING: new Set<JobStatus>(['PLAYING', 'FAILED', 'UNCERTAIN', 'PAUSED', 'CANCELLED']),
   PLAYING: new Set<JobStatus>(['COMPLETED', 'CANCELLED', 'FAILED', 'PAUSED']),

@@ -73,6 +73,9 @@ export interface JobRecord {
   createdAt: string;
   updatedAt: string;
   attemptId: string | null;
+  workerId: string | null;
+  leaseExpiresAt: string | null;
+  fencingToken: number;
   providerInteractionId: string | null;
   errorCode: string | null;
   durationMs: number | null;
@@ -239,7 +242,28 @@ export interface JobRepository {
       now?: string;
     }
   ): JobRecord;
-  claimQueuedJob(options: { jobId?: string; attemptId: string; now: string }): JobRecord | null;
+  claimQueuedJob(options: {
+    jobId?: string;
+    attemptId: string;
+    workerId?: string;
+    leaseExpiresAt?: string;
+    now: string;
+  }): JobRecord | null;
+  renewJobLease(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    leaseExpiresAt: string;
+    now: string;
+  }): boolean;
+  reconcileTransaction(options: {
+    actorId: string;
+    nextProbeState: ProbeState;
+    now: string;
+    note?: string;
+    resolveJob?: { jobId: string; resolution: 'SPENT' | 'RELEASED' };
+  }): { unlocked: boolean; remainingUncertain: number; reason?: string };
+  listUncertainReservations(): BudgetReservationRecord[];
   getEvents(jobId: string): JobEventRecord[];
   countByStatuses(statuses: JobStatus[]): number;
   getLastActorRequestTime(actorId: string): string | null;
@@ -303,6 +327,7 @@ export interface HealthReport {
     probeState: ProbeState;
     liveLocked: boolean;
     liveLockReason: string | null;
+    uncertainCount: number;
     hasGeminiKey: boolean;
     projectBinding: 'matched' | 'mismatched' | 'unknown';
     confirmationStatus: 'valid' | 'missing' | 'expired' | 'invalid';

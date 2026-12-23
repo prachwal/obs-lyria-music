@@ -129,68 +129,75 @@ export class MusicService {
     nextProbeState: ProbeState = 'VERIFIED',
     note?: string,
     resolveJob?: { jobId: string; resolution: 'SPENT' | 'RELEASED' }
-  ): void {
+  ): { unlocked: boolean; remainingUncertain: number; reason?: string } {
     const now = this.clock().toISOString();
-    if (resolveJob) {
-      const existing = this.budget.getReservation(resolveJob.jobId);
-      if (existing && existing.status === 'UNCERTAIN') {
-        this.budget.updateReservationStatus(resolveJob.jobId, resolveJob.resolution, now);
-      }
-      const job = this.jobs.getById(resolveJob.jobId);
-      if (job && job.status === 'UNCERTAIN') {
-        this.jobs.transition(job.id, resolveJob.resolution === 'SPENT' ? 'FAILED' : 'CANCELLED', {
-          note: `Reconciled as ${resolveJob.resolution} by ${actorId}${note ? `: ${note}` : ''}`,
-          now
-        });
-      }
-    }
-    this.jobs.setSetting('live_lock_reason', '');
-    this.jobs.setSetting('probe_state', nextProbeState);
-    this.jobs.setSetting('last_reconciled_at', now);
-    this.jobs.setSetting('last_reconciled_by', actorId);
-    this.logger.info('Live generation lock reconciled by operator', {
+    const outcome = this.jobs.reconcileTransaction({
+      actorId,
+      nextProbeState,
+      now,
+      note,
+      resolveJob
+    });
+    this.logger.info('Live generation reconciliation attempted', {
       actorId,
       nextProbeState,
       resolvedJobId: resolveJob?.jobId ?? null,
       resolution: resolveJob?.resolution ?? null,
+      unlocked: outcome.unlocked,
+      remainingUncertain: outcome.remainingUncertain,
       note
     });
+    return outcome;
+  }
+
+  getUncertainReservations() {
+    return this.jobs.listUncertainReservations();
   }
 
   recoverAfterRestart(options?: { activeLeaseMs?: number }): {
     paused: boolean;
     uncertainJobs: string[];
     skippedActiveJobs: string[];
+    missingAudioJobs: string[];
     readyJobs: number;
     queuedJobs: number;
   } {
     const nowDate = this.clock();
+    const nowMs = nowDate.getTime();
     const now = nowDate.toISOString();
-    const activeLeaseMs = options?.activeLeaseMs ?? 360_000;
+    const activeLeaseMs = options?.activeLeaseMs ?? 45_000;
     const uncertainJobs: string[] = [];
     const skippedActiveJobs: string[] = [];
+    const missingAudioJobs: string[] = [];
 
-    for (const job of this.jobs.list({ statuses: ['GENERATING'], limit: 50 })) {
-      const ageMs = nowDate.getTime() - Date.parse(job.updatedAt);
-      // Do not falsely interrupt a job currently held by an active worker within its lease window.
-      if (this.generating || (activeLeaseMs > 0 && !Number.isNaN(ageMs) && ageMs < activeLeaseMs)) {
+    // Handle ALL non-terminal generation/validation states (GENERATING and VALIDATING).
+    for (const job of this.jobs.list({ statuses: ['GENERATING', 'VALIDATING'], limit: 50 })) {
+      const leaseExpMs = job.leaseExpiresAt ? Date.parse(job.leaseExpiresAt) : NaN;
+      const updatedMs = Date.parse(job.updatedAt);
+      const leaseActive = !Number.isNaN(leaseExpMs) && leaseExpMs > nowMs;
+      const fallbackActive =
+        Number.isNaN(leaseExpMs) && activeLeaseMs > 0 && !Number.isNaN(updatedMs) && nowMs - updatedMs < activeLeaseMs;
+
+      if (this.generating || leaseActive || fallbackActive) {
         skippedActiveJobs.push(job.id);
         continue;
       }
+
+      if (job.executionMode === 'live') {
+        this.lockLiveGeneration(`restart_interrupted:${job.id}`);
+        this.budget.updateReservationStatus(job.id, 'UNCERTAIN', now);
+      }
+
       this.jobs.transition(job.id, 'UNCERTAIN', {
         errorCode: 'RESTART_INTERRUPTED',
-        note: 'Interrupted during generation; manual billing check required.',
+        note: `Interrupted during ${job.status}; manual billing check required.`,
         now
       });
-      if (job.executionMode === 'live') {
-        this.budget.updateReservationStatus(job.id, 'UNCERTAIN', now);
-        this.lockLiveGeneration(`restart_interrupted:${job.id}`);
-      }
       uncertainJobs.push(job.id);
     }
 
     for (const job of this.jobs.list({ statuses: ['STARTING', 'PLAYING'], limit: 50 })) {
-      const ageMs = nowDate.getTime() - Date.parse(job.updatedAt);
+      const ageMs = nowMs - Date.parse(job.updatedAt);
       if (this.playing || (activeLeaseMs > 0 && !Number.isNaN(ageMs) && ageMs < activeLeaseMs)) {
         skippedActiveJobs.push(job.id);
         continue;
@@ -214,11 +221,12 @@ export class MusicService {
       paused: this.paused,
       uncertainCount: uncertainJobs.length,
       skippedActiveCount: skippedActiveJobs.length,
+      missingAudioCount: missingAudioJobs.length,
       readyJobs,
       queuedJobs
     });
 
-    return { paused: this.paused, uncertainJobs, skippedActiveJobs, readyJobs, queuedJobs };
+    return { paused: this.paused, uncertainJobs, skippedActiveJobs, missingAudioJobs, readyJobs, queuedJobs };
   }
 
   async handleCommand(envelope: CommandEnvelope): Promise<CommandResult> {
@@ -385,10 +393,16 @@ export class MusicService {
     if (this.generating || this.paused) return null;
 
     const attemptId = `att_${randomUUID().slice(0, 8)}`;
+    const workerId = `worker_${process.pid}_${attemptId}`;
+    const leaseDurationMs = 45_000;
+    const heartbeatIntervalMs = 15_000;
+    const claimNow = this.clock();
     const claimed = this.jobs.claimQueuedJob({
       jobId: targetJobId,
       attemptId,
-      now: this.clock().toISOString()
+      workerId,
+      leaseExpiresAt: new Date(claimNow.getTime() + leaseDurationMs).toISOString(),
+      now: claimNow.toISOString()
     });
     if (!claimed) return null;
 
@@ -397,6 +411,22 @@ export class MusicService {
     this.activeAbortController = controller;
     let dispatchedToPaidProvider = false;
     const isLiveJob = claimed.executionMode === 'live';
+
+    const heartbeatTimer = setInterval(() => {
+      try {
+        const hbNow = this.clock();
+        this.jobs.renewJobLease({
+          jobId: claimed.id,
+          workerId,
+          fencingToken: claimed.fencingToken,
+          leaseExpiresAt: new Date(hbNow.getTime() + leaseDurationMs).toISOString(),
+          now: hbNow.toISOString()
+        });
+      } catch {
+        // Best-effort heartbeat; failure will allow recovery once lease expires.
+      }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
 
     try {
       let providerToUse: MusicProvider;
@@ -579,6 +609,7 @@ export class MusicService {
       });
       return this.jobs.getById(claimed.id);
     } finally {
+      clearInterval(heartbeatTimer);
       this.generating = false;
       this.activeAbortController = null;
     }
@@ -892,6 +923,7 @@ export class MusicService {
         probeState: this.getProbeState(),
         liveLocked: Boolean(liveLockReason),
         liveLockReason,
+        uncertainCount: this.jobs.listUncertainReservations().length,
         hasGeminiKey: inspection.hasGeminiKey,
         projectBinding: inspection.projectBinding,
         confirmationStatus: inspection.confirmationStatus,

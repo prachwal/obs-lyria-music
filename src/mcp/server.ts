@@ -101,6 +101,18 @@ export function createMcpServer(deps: { service: MusicService; playback: Playbac
   );
 
   server.tool(
+    'music_uncertain',
+    'List unresolved UNCERTAIN budget reservations blocking live generation',
+    {},
+    async () =>
+      runTool(async () => ({
+        probeState: service.getProbeState(),
+        liveLockReason: service.getLiveLockReason(),
+        items: service.getUncertainReservations()
+      }))
+  );
+
+  server.tool(
     'music_reconcile',
     'Clear live generation lock and optionally resolve an UNCERTAIN reservation after Cloud Billing check',
     {
@@ -114,8 +126,9 @@ export function createMcpServer(deps: { service: MusicService; playback: Playbac
       runTool(async () => {
         const resolveJob =
           resolveJobId && resolution ? { jobId: resolveJobId, resolution } : undefined;
-        service.reconcileLiveLock('mcp-operator', nextProbeState, note, resolveJob);
-        return service.getHealth();
+        const outcome = service.reconcileLiveLock('mcp-operator', nextProbeState, note, resolveJob);
+        const health = await service.getHealth();
+        return { outcome, health };
       })
   );
 

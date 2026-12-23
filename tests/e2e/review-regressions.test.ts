@@ -552,12 +552,125 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
     expect(store.getReservation(jobId)?.status).toBe('UNCERTAIN');
 
     // Explicit reconcile resolves both the lock AND the UNCERTAIN reservation
-    service.reconcileLiveLock('owner', 'VERIFIED', 'Checked Cloud Billing', {
+    const reconcileOutcome = service.reconcileLiveLock('owner', 'VERIFIED', 'Checked Cloud Billing', {
       jobId,
       resolution: 'SPENT'
     });
+    expect(reconcileOutcome.unlocked).toBe(true);
+    expect(reconcileOutcome.remainingUncertain).toBe(0);
     expect(service.getLiveLockReason()).toBeNull();
     expect(store.getReservation(jobId)?.status).toBe('SPENT');
     expect(store.getById(jobId)?.status).toBe('FAILED');
+  });
+
+  it('transitions VALIDATING -> UNCERTAIN on storage failure after paid response without deadlock', async () => {
+    const wav = createSineWav(22050, 0.25, 440);
+    const { service, store, paidSpy } = setup({
+      liveGenerate: async () => ({
+        mime: 'audio/wav',
+        bytes: wav,
+        optionalProviderInteractionId: 'int_disk_fail',
+        estimatedDurationMs: 250
+      })
+    });
+    // Force storage persist failure after live provider already returned HTTP 200 audio
+    const origPersist = (service as unknown as { audioStorage: LocalAudioStorage }).audioStorage.persist.bind(
+      (service as unknown as { audioStorage: LocalAudioStorage }).audioStorage
+    );
+    (service as unknown as { audioStorage: LocalAudioStorage }).audioStorage.persist = async () => {
+      throw new AppError('AUDIO_INVALID', 'Simulated disk full / corrupt WAV', { status: 500 });
+    };
+
+    const enq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'disk failure test',
+      mode: 'vocal',
+      live: true
+    });
+    const res = await service.processNextGeneration(enq.job?.id);
+    expect(res?.status).toBe('UNCERTAIN');
+    expect(store.getReservation(enq.job!.id)?.status).toBe('UNCERTAIN');
+    expect(service.getProbeState()).toBe('RECONCILIATION_REQUIRED');
+    expect(paidSpy).toHaveBeenCalledTimes(1);
+
+    // Unlock attempt WITHOUT resolving UNCERTAIN reservation MUST refuse to unlock
+    const blocked = service.reconcileLiveLock('owner', 'VERIFIED', 'premature unlock');
+    expect(blocked.unlocked).toBe(false);
+    expect(blocked.remainingUncertain).toBe(1);
+    expect(service.getProbeState()).toBe('RECONCILIATION_REQUIRED');
+
+    // Mock job can still run cleanly while live is locked
+    (service as unknown as { audioStorage: LocalAudioStorage }).audioStorage.persist = origPersist;
+    const mockJob = await service.enqueueGeneration({
+      source: 'mcp',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'mock continues',
+      mode: 'vocal',
+      live: false
+    });
+    const mockRes = await service.processNextGeneration(mockJob.job?.id);
+    expect(mockRes?.status).toBe('READY');
+    expect(paidSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers stale VALIDATING job idempotently and enforces fencing token on lease renewal', async () => {
+    const nowRef = { current: new Date('2026-12-23T12:00:00.000Z') };
+    const { service, store } = setup({ nowRef });
+
+    const enq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'validating crash',
+      mode: 'vocal',
+      live: true
+    });
+    const jobId = enq.job!.id;
+    const claimed = store.claimQueuedJob({
+      jobId,
+      attemptId: 'att_f',
+      workerId: 'w_1',
+      leaseExpiresAt: '2026-12-23T12:00:45.000Z',
+      now: nowRef.current.toISOString()
+    });
+    expect(claimed?.fencingToken).toBeGreaterThan(0);
+
+    // Stale fencing token cannot renew lease
+    expect(
+      store.renewJobLease({
+        jobId,
+        workerId: 'w_1',
+        fencingToken: (claimed?.fencingToken ?? 1) + 99,
+        leaseExpiresAt: '2026-12-23T12:02:00.000Z',
+        now: '2026-12-23T12:00:20.000Z'
+      })
+    ).toBe(false);
+
+    // Valid fencing token renews lease
+    expect(
+      store.renewJobLease({
+        jobId,
+        workerId: 'w_1',
+        fencingToken: claimed!.fencingToken,
+        leaseExpiresAt: '2026-12-23T12:01:30.000Z',
+        now: '2026-12-23T12:00:20.000Z'
+      })
+    ).toBe(true);
+
+    // Move to VALIDATING, let lease expire, run recovery twice (idempotent)
+    store.transition(jobId, 'VALIDATING', { now: '2026-12-23T12:00:25.000Z' });
+    nowRef.current = new Date('2026-12-23T12:02:00.000Z');
+
+    const r1 = service.recoverAfterRestart();
+    expect(r1.uncertainJobs).toContain(jobId);
+    expect(store.getById(jobId)?.status).toBe('UNCERTAIN');
+    expect(store.getReservation(jobId)?.status).toBe('UNCERTAIN');
+
+    const r2 = service.recoverAfterRestart();
+    expect(r2.uncertainJobs).toHaveLength(0);
+    expect(store.getById(jobId)?.status).toBe('UNCERTAIN');
   });
 });

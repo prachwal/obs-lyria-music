@@ -13,6 +13,7 @@ describe('state-machine', () => {
 
   it('allows UNCERTAIN for unknown paid generation outcomes', () => {
     expect(canTransition('GENERATING', 'UNCERTAIN')).toBe(true);
+    expect(canTransition('VALIDATING', 'UNCERTAIN')).toBe(true);
     expect(canTransition('UNCERTAIN', 'READY')).toBe(true);
     expect(canTransition('UNCERTAIN', 'FAILED')).toBe(true);
     expect(canTransition('UNCERTAIN', 'QUEUED')).toBe(false);
