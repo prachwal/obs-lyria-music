@@ -19,3 +19,5 @@ Agent lokalny Windows 11 / Node.js + TypeScript, Twitch EventSub WebSocket i OBS
 - [Backlog](docs/TASKS.md) / [GitHub Issues](../../issues)
 
 Nie umieszczaj kluczy API, tokenów ani nagrań w repozytorium. Mock i blokada płatnych operacji są domyślną konfiguracją projektową.
+
+**Warunek live:** wykorzystanie uprawnionych kredytów Gen AI & Cloud Google Developer Program przez Gemini API; właściwy klucz wyłącznie w lokalnym sekret store/.env. [Obowiązkowy preflight #13](https://github.com/prachwal/obs-lyria-music/issues/13) przed pierwszym prawdziwym requestem, brak zweryfikowanego finansowania = mock/wstrzymanie.
