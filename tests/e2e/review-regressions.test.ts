@@ -10,7 +10,7 @@ import { createLogger } from '../../src/core/logger.js';
 import { MusicService } from '../../src/core/service.js';
 import type { BillingConfirmation, MusicProvider } from '../../src/core/types.js';
 import { LyriaProvider } from '../../src/providers/lyria-provider.js';
-import { MockMusicProvider } from '../../src/providers/mock-provider.js';
+import { createSineWav, MockMusicProvider } from '../../src/providers/mock-provider.js';
 import { LocalAudioStorage } from '../../src/storage/audio-storage.js';
 import { SqliteStore } from '../../src/storage/sqlite-store.js';
 
@@ -260,5 +260,134 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
     expect(() =>
       parseJsonNoDuplicateKeys('{"billing":{"policy":"credit-only"},"billing":{}}')
     ).toThrow(/Duplicate JSON key/i);
+  });
+
+  it('locks further live calls after a successful FIRST_PROBE_PENDING request until reconciled', async () => {
+    const wav = createSineWav(22050, 0.25, 440);
+    const { service, paidSpy } = setup({
+      liveGenerate: async () => ({
+        mime: 'audio/wav',
+        bytes: wav,
+        optionalProviderInteractionId: 'int_probe_ok',
+        estimatedDurationMs: 250
+      })
+    });
+
+    expect(service.getProbeState()).toBe('FIRST_PROBE_PENDING');
+    const probe = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'first live probe',
+      mode: 'vocal',
+      live: true
+    });
+    const probeRes = await service.processNextGeneration(probe.job?.id);
+    expect(probeRes?.status).toBe('READY');
+    expect(service.getProbeState()).toBe('RECONCILIATION_REQUIRED');
+    expect(service.getLiveLockReason()).toContain('first_probe_awaiting_reconciliation');
+    expect(paidSpy).toHaveBeenCalledTimes(1);
+
+    // Second live request MUST be blocked until operator explicitly reconciles
+    await expect(
+      service.enqueueGeneration({
+        source: 'cli',
+        actorId: 'op',
+        roles: ['broadcaster'],
+        prompt: 'second live request before verification',
+        mode: 'vocal',
+        live: true
+      })
+    ).rejects.toThrow(/zablokowany/i);
+    expect(paidSpy).toHaveBeenCalledTimes(1);
+
+    // After explicit operator reconciliation, live is allowed again
+    service.reconcileLiveLock('owner', 'VERIFIED', 'Confirmed credit coverage in Cloud Billing');
+    expect(service.getProbeState()).toBe('VERIFIED');
+    const second = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'second live request after verification',
+      mode: 'vocal',
+      live: true
+    });
+    const secondRes = await service.processNextGeneration(second.job?.id);
+    expect(secondRes?.status).toBe('READY');
+    expect(paidSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('prevents concurrent workers from claiming different jobs simultaneously in SQLite', () => {
+    const { store } = setup();
+    const now = '2026-12-23T12:00:00.000Z';
+    const base = {
+      source: 'cli' as const,
+      actorId: 'op',
+      prompt: 'p',
+      mode: 'vocal' as const,
+      executionMode: 'mock' as const,
+      model: 'lyria-4',
+      dayUtc: '2026-12-23',
+      monthUtc: '2026-12',
+      amountUsdCents: 0,
+      maxPending: 5,
+      maxRequestsPerDay: 10,
+      maxDailyUsdCents: 100,
+      maxMonthlyUsdCents: 1000,
+      now,
+      reserveBudget: false
+    };
+    store.enqueueWithBudget({ ...base, id: 'job_w1', dedupKey: 'cli:w1' });
+    store.enqueueWithBudget({ ...base, id: 'job_w2', dedupKey: 'cli:w2' });
+
+    const claim1 = store.claimQueuedJob({ jobId: 'job_w1', attemptId: 'att_1', now });
+    expect(claim1?.id).toBe('job_w1');
+
+    // Global DB lock: a second worker trying to claim a DIFFERENT job gets null.
+    const claim2 = store.claimQueuedJob({ jobId: 'job_w2', attemptId: 'att_2', now });
+    expect(claim2).toBeNull();
+  });
+
+  it('redates budget reservation to actual dispatch UTC day/month across midnight/month boundary', async () => {
+    const wav = createSineWav(22050, 0.25, 440);
+    const nowRef = { current: new Date('2026-12-31T23:59:00.000Z') };
+    const confirmationRef = {
+      current: {
+        projectId,
+        keyFingerprintSha256: hashKeyFingerprint(apiKey),
+        availableCreditUsdCents: 500,
+        observedAt: '2026-12-31T23:00:00.000Z',
+        expiresAt: '2027-01-01T12:00:00.000Z',
+        confirmedBy: 'owner'
+      }
+    };
+    const { service, store } = setup({
+      nowRef,
+      confirmationRef,
+      liveGenerate: async () => ({
+        mime: 'audio/wav',
+        bytes: wav,
+        optionalProviderInteractionId: 'int_ny',
+        estimatedDurationMs: 250
+      })
+    });
+
+    const enq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'new year track',
+      mode: 'vocal',
+      live: true
+    });
+    expect(store.getReservation(enq.job!.id)?.dayUtc).toBe('2026-12-31');
+    expect(store.getReservation(enq.job!.id)?.monthUtc).toBe('2026-12');
+
+    // Dispatch happens after midnight into the next day and month
+    nowRef.current = new Date('2027-01-01T00:01:00.000Z');
+    const res = await service.processNextGeneration(enq.job?.id);
+    expect(res?.status).toBe('READY');
+    expect(store.getReservation(enq.job!.id)?.dayUtc).toBe('2027-01-01');
+    expect(store.getReservation(enq.job!.id)?.monthUtc).toBe('2027-01');
   });
 });

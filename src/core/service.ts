@@ -406,6 +406,14 @@ export class MusicService {
             { status: 403 }
           );
         }
+        // Assign reservation to actual dispatch billing period (UTC day/month).
+        const dispatchNow = this.clock();
+        this.budget.redateReservation(
+          claimed.id,
+          utcDayKey(dispatchNow),
+          utcMonthKey(dispatchNow),
+          dispatchNow.toISOString()
+        );
         providerToUse = this.liveProvider;
         dispatchedToPaidProvider = true;
       }
@@ -442,6 +450,12 @@ export class MusicService {
 
       if (isLiveJob) {
         this.budget.updateReservationStatus(claimed.id, 'SPENT', this.clock().toISOString());
+        if (
+          this.config.billing.requireFirstProbeReconciliation &&
+          this.getProbeState() === 'FIRST_PROBE_PENDING'
+        ) {
+          this.lockLiveGeneration(`first_probe_awaiting_reconciliation:${claimed.id}`);
+        }
       }
 
       this.logger.info('Job generated and validated', {

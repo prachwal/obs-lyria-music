@@ -320,6 +320,15 @@ export class SqliteStore implements JobRepository, BudgetRepository {
   claimQueuedJob(options: { jobId?: string; attemptId: string; now: string }): JobRecord | null {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
+      // Global single-worker lock across all processes sharing this SQLite database.
+      const active = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('GENERATING', 'VALIDATING')")
+        .get() as { cnt: number };
+      if (Number(active.cnt) > 0) {
+        this.db.exec('COMMIT;');
+        return null;
+      }
+
       const row = options.jobId
         ? (this.db
             .prepare("SELECT * FROM jobs WHERE id = ? AND status = 'QUEUED' LIMIT 1")
@@ -488,6 +497,14 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     this.db
       .prepare('UPDATE budget_reservations SET status = ?, updatedAt = ? WHERE jobId = ?')
       .run(status, now, jobId);
+  }
+
+  redateReservation(jobId: string, dayUtc: string, monthUtc: string, now: string): void {
+    this.db
+      .prepare(
+        'UPDATE budget_reservations SET dayUtc = ?, monthUtc = ?, updatedAt = ? WHERE jobId = ?'
+      )
+      .run(dayUtc, monthUtc, now, jobId);
   }
 }
 

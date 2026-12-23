@@ -257,6 +257,7 @@ export interface BudgetRepository {
     status: BudgetReservationStatus,
     now: string
   ): void;
+  redateReservation(jobId: string, dayUtc: string, monthUtc: string, now: string): void;
 }
 
 export interface OverlayState {
