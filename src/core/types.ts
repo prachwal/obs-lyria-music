@@ -76,6 +76,7 @@ export interface JobRecord {
   workerId: string | null;
   leaseExpiresAt: string | null;
   fencingToken: number;
+  dispatchedAt: string | null;
   providerInteractionId: string | null;
   errorCode: string | null;
   durationMs: number | null;
@@ -262,6 +263,13 @@ export interface JobRepository {
     fencingToken: number;
     now: string;
   }): boolean;
+  markValidating(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    providerInteractionId: string | null;
+    now: string;
+  }): JobRecord | null;
   completeGeneration(options: {
     jobId: string;
     workerId: string;
@@ -298,7 +306,8 @@ export interface JobRepository {
   recoverExpiredGenerationJobs(options: {
     now: string;
     activeLeaseMs: number;
-  }): string[];
+  }): { uncertainJobs: string[]; failedBeforeDispatchJobs: string[] };
+  getPlaybackLease(): { ownerId: string | null; leaseExpiresAt: string | null };
   acquirePlaybackLease(options: {
     ownerId: string;
     leaseExpiresAt: string;

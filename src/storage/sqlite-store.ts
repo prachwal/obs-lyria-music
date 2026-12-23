@@ -16,7 +16,7 @@ import type {
   ProbeState
 } from '../core/types.js';
 
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 
 export class SqliteStore implements JobRepository, BudgetRepository {
   private readonly db: DatabaseSync;
@@ -59,6 +59,7 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         workerId TEXT,
         leaseExpiresAt TEXT,
         fencingToken INTEGER NOT NULL DEFAULT 0,
+        dispatchedAt TEXT,
         providerInteractionId TEXT,
         errorCode TEXT,
         durationMs INTEGER,
@@ -114,6 +115,9 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     }
     if (!colNames.has('fencingToken')) {
       this.db.exec('ALTER TABLE jobs ADD COLUMN fencingToken INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!colNames.has('dispatchedAt')) {
+      this.db.exec('ALTER TABLE jobs ADD COLUMN dispatchedAt TEXT;');
     }
 
     this.setSetting('schema_version', SCHEMA_VERSION);
@@ -453,7 +457,7 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     try {
       const row = this.db
         .prepare(
-          `SELECT id, status, workerId, fencingToken, leaseExpiresAt
+          `SELECT id, status, workerId, fencingToken, leaseExpiresAt, dispatchedAt
              FROM jobs WHERE id = ?`
         )
         .get(options.jobId) as Record<string, unknown> | undefined;
@@ -462,8 +466,23 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         row.status !== 'GENERATING' ||
         row.workerId !== options.workerId ||
         Number(row.fencingToken) !== options.fencingToken ||
-        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now)
+        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now) ||
+        row.dispatchedAt !== null
       ) {
+        this.db.exec('COMMIT;');
+        return false;
+      }
+      const updated = this.db
+        .prepare(
+          `UPDATE jobs
+              SET dispatchedAt = ?, updatedAt = ?
+            WHERE id = ?
+              AND workerId = ?
+              AND fencingToken = ?
+              AND dispatchedAt IS NULL`
+        )
+        .run(options.now, options.now, options.jobId, options.workerId, options.fencingToken);
+      if (Number(updated.changes) !== 1) {
         this.db.exec('COMMIT;');
         return false;
       }
@@ -479,6 +498,60 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         );
       this.db.exec('COMMIT;');
       return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  markValidating(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    providerInteractionId: string | null;
+    now: string;
+  }): JobRecord | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT id, status, workerId, fencingToken, leaseExpiresAt FROM jobs WHERE id = ?')
+        .get(options.jobId) as Record<string, unknown> | undefined;
+      if (
+        !row ||
+        row.status !== 'GENERATING' ||
+        row.workerId !== options.workerId ||
+        Number(row.fencingToken) !== options.fencingToken ||
+        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now)
+      ) {
+        this.db.exec('COMMIT;');
+        return null;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE jobs
+              SET status = 'VALIDATING',
+                  providerInteractionId = ?,
+                  updatedAt = ?
+            WHERE id = ? AND workerId = ? AND fencingToken = ? AND status = 'GENERATING'`
+        )
+        .run(
+          options.providerInteractionId,
+          options.now,
+          options.jobId,
+          options.workerId,
+          options.fencingToken
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, 'GENERATING', 'VALIDATING', ?, NULL, ?)`
+        )
+        .run(options.jobId, options.now, `fenced_validating:${options.workerId}`);
+
+      this.db.exec('COMMIT;');
+      return this.getById(options.jobId);
     } catch (error) {
       this.db.exec('ROLLBACK;');
       throw error;
@@ -502,13 +575,14 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.db
-        .prepare('SELECT id, status, workerId, fencingToken FROM jobs WHERE id = ?')
+        .prepare('SELECT id, status, workerId, fencingToken, leaseExpiresAt FROM jobs WHERE id = ?')
         .get(options.jobId) as Record<string, unknown> | undefined;
       if (
         !row ||
         row.status !== 'VALIDATING' ||
         row.workerId !== options.workerId ||
-        Number(row.fencingToken) !== options.fencingToken
+        Number(row.fencingToken) !== options.fencingToken ||
+        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now)
       ) {
         this.db.exec('COMMIT;');
         return null;
@@ -582,13 +656,14 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.db
-        .prepare('SELECT id, status, workerId, fencingToken FROM jobs WHERE id = ?')
+        .prepare('SELECT id, status, workerId, fencingToken, leaseExpiresAt FROM jobs WHERE id = ?')
         .get(options.jobId) as Record<string, unknown> | undefined;
       if (
         !row ||
         (row.status !== 'GENERATING' && row.status !== 'VALIDATING') ||
         row.workerId !== options.workerId ||
-        Number(row.fencingToken) !== options.fencingToken
+        Number(row.fencingToken) !== options.fencingToken ||
+        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now)
       ) {
         this.db.exec('COMMIT;');
         return null;
@@ -642,13 +717,14 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const row = this.db
-        .prepare('SELECT id, status, workerId, fencingToken FROM jobs WHERE id = ?')
+        .prepare('SELECT id, status, workerId, fencingToken, leaseExpiresAt FROM jobs WHERE id = ?')
         .get(options.jobId) as Record<string, unknown> | undefined;
       if (
         !row ||
         (row.status !== 'GENERATING' && row.status !== 'VALIDATING') ||
         row.workerId !== options.workerId ||
-        Number(row.fencingToken) !== options.fencingToken
+        Number(row.fencingToken) !== options.fencingToken ||
+        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now)
       ) {
         this.db.exec('COMMIT;');
         return null;
@@ -691,17 +767,21 @@ export class SqliteStore implements JobRepository, BudgetRepository {
     }
   }
 
-  recoverExpiredGenerationJobs(options: { now: string; activeLeaseMs: number }): string[] {
+  recoverExpiredGenerationJobs(options: {
+    now: string;
+    activeLeaseMs: number;
+  }): { uncertainJobs: string[]; failedBeforeDispatchJobs: string[] } {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const nowMs = Date.parse(options.now);
       const rows = this.db
         .prepare(
-          "SELECT id, status, executionMode, leaseExpiresAt, updatedAt, fencingToken FROM jobs WHERE status IN ('GENERATING', 'VALIDATING')"
+          "SELECT id, status, executionMode, leaseExpiresAt, updatedAt, fencingToken, dispatchedAt FROM jobs WHERE status IN ('GENERATING', 'VALIDATING')"
         )
         .all() as Array<Record<string, unknown>>;
 
-      const recovered: string[] = [];
+      const uncertainJobs: string[] = [];
+      const failedBeforeDispatchJobs: string[] = [];
       for (const row of rows) {
         const leaseExpMs = typeof row.leaseExpiresAt === 'string' ? Date.parse(row.leaseExpiresAt) : NaN;
         const updatedMs = Date.parse(String(row.updatedAt));
@@ -719,8 +799,45 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         const fromState = String(row.status);
         const nextFence = Number(this.getSetting('next_fencing_token') ?? '0') + 1;
         this.setSetting('next_fencing_token', String(nextFence));
+        const wasDispatched =
+          row.dispatchedAt !== null && row.dispatchedAt !== undefined && String(row.dispatchedAt).length > 0;
+        const isLive = row.executionMode === 'live';
 
-        if (row.executionMode === 'live') {
+        // Stage-aware recovery:
+        // - If live job was NEVER dispatched before crash (dispatchedAt IS NULL and still GENERATING),
+        //   it is safe to mark FAILED and RELEASE its reservation without locking live.
+        // - If dispatched (or already VALIDATING), mark UNCERTAIN and engage global live lock.
+        const interruptedBeforeApi = isLive && !wasDispatched && fromState === 'GENERATING';
+
+        if (interruptedBeforeApi) {
+          this.db
+            .prepare(
+              "UPDATE budget_reservations SET status = 'RELEASED', updatedAt = ? WHERE jobId = ? AND status = 'RESERVED'"
+            )
+            .run(options.now, id);
+          this.db
+            .prepare(
+              `UPDATE jobs
+                  SET status = 'FAILED',
+                      errorCode = 'RESTART_INTERRUPTED',
+                      workerId = NULL,
+                      leaseExpiresAt = NULL,
+                      fencingToken = ?,
+                      updatedAt = ?
+                WHERE id = ?`
+            )
+            .run(nextFence, options.now, id);
+          this.db
+            .prepare(
+              `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+               VALUES (?, ?, 'FAILED', ?, 'RESTART_INTERRUPTED', ?)`
+            )
+            .run(id, fromState, options.now, `Recovered before API dispatch; reservation released; fence -> ${nextFence}`);
+          failedBeforeDispatchJobs.push(id);
+          continue;
+        }
+
+        if (isLive) {
           this.setSetting('live_lock_reason', `restart_interrupted:${id}`);
           this.setSetting('probe_state', 'RECONCILIATION_REQUIRED');
           this.db
@@ -749,17 +866,26 @@ export class SqliteStore implements JobRepository, BudgetRepository {
             `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
              VALUES (?, ?, 'UNCERTAIN', ?, 'RESTART_INTERRUPTED', ?)`
           )
-          .run(id, fromState, options.now, `Recovered expired lease; invalidated old fence -> ${nextFence}`);
+          .run(id, fromState, options.now, `Recovered expired lease after dispatch; invalidated old fence -> ${nextFence}`);
 
-        recovered.push(id);
+        uncertainJobs.push(id);
       }
 
       this.db.exec('COMMIT;');
-      return recovered;
+      return { uncertainJobs, failedBeforeDispatchJobs };
     } catch (error) {
       this.db.exec('ROLLBACK;');
       throw error;
     }
+  }
+
+  getPlaybackLease(): { ownerId: string | null; leaseExpiresAt: string | null } {
+    const owner = this.getSetting('playback_lease_owner');
+    const exp = this.getSetting('playback_lease_expires_at');
+    return {
+      ownerId: owner && owner.length > 0 ? owner : null,
+      leaseExpiresAt: exp && exp.length > 0 ? exp : null
+    };
   }
 
   acquirePlaybackLease(options: { ownerId: string; leaseExpiresAt: string; now: string }): boolean {
@@ -1154,6 +1280,7 @@ function mapJobRow(row: Record<string, unknown>): JobRecord {
     workerId: row.workerId ? String(row.workerId) : null,
     leaseExpiresAt: row.leaseExpiresAt ? String(row.leaseExpiresAt) : null,
     fencingToken: row.fencingToken !== null && row.fencingToken !== undefined ? Number(row.fencingToken) : 0,
+    dispatchedAt: row.dispatchedAt ? String(row.dispatchedAt) : null,
     providerInteractionId: row.providerInteractionId ? String(row.providerInteractionId) : null,
     errorCode: row.errorCode ? String(row.errorCode) : null,
     durationMs: row.durationMs !== null && row.durationMs !== undefined ? Number(row.durationMs) : null,

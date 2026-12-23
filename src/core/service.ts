@@ -101,16 +101,20 @@ export class MusicService {
     });
   }
 
-  dispose(): void {
-    this.unsubscribeEnded?.();
-    this.unsubscribeEnded = undefined;
-    this.activeAbortController?.abort();
-    this.activeAbortController = null;
+  private releasePlaybackControl(): void {
     if (this.playbackHeartbeat) {
       clearInterval(this.playbackHeartbeat);
       this.playbackHeartbeat = null;
     }
     this.jobs.releasePlaybackLease(this.playbackOwnerId);
+  }
+
+  dispose(): void {
+    this.unsubscribeEnded?.();
+    this.unsubscribeEnded = undefined;
+    this.activeAbortController?.abort();
+    this.activeAbortController = null;
+    this.releasePlaybackControl();
   }
 
   getProbeState(): ProbeState {
@@ -165,6 +169,7 @@ export class MusicService {
   recoverAfterRestart(options?: { activeLeaseMs?: number }): {
     paused: boolean;
     uncertainJobs: string[];
+    failedBeforeDispatchJobs: string[];
     skippedActiveJobs: string[];
     missingAudioJobs: string[];
     readyJobs: number;
@@ -178,10 +183,12 @@ export class MusicService {
     const missingAudioJobs: string[] = [];
 
     // Atomic recovery of expired GENERATING/VALIDATING jobs inside a single transaction.
-    // Re-verifies leaseExpiresAt inside BEGIN IMMEDIATE and invalidates old fencingToken.
-    const uncertainJobs = this.generating
-      ? []
+    // Distinguishes pre-dispatch (FAILED + RELEASED) from post-dispatch (UNCERTAIN + lock).
+    const recoveredGen = this.generating
+      ? { uncertainJobs: [], failedBeforeDispatchJobs: [] }
       : this.jobs.recoverExpiredGenerationJobs({ now, activeLeaseMs });
+    const uncertainJobs = recoveredGen.uncertainJobs;
+    const failedBeforeDispatchJobs = recoveredGen.failedBeforeDispatchJobs;
 
     // Verify existing READY audio files exist and match stored SHA-256.
     for (const job of this.jobs.list({ statuses: ['READY'], limit: 200 })) {
@@ -216,15 +223,21 @@ export class MusicService {
       }
     }
 
+    // Recovery of STARTING/PLAYING relies on actual OBS playback lease validity, not updatedAt age.
+    const pbLease = this.jobs.getPlaybackLease();
+    const pbLeaseActive =
+      Boolean(pbLease.ownerId) &&
+      Boolean(pbLease.leaseExpiresAt) &&
+      Date.parse(pbLease.leaseExpiresAt!) > nowMs;
+
     for (const job of this.jobs.list({ statuses: ['STARTING', 'PLAYING'], limit: 50 })) {
-      const ageMs = nowMs - Date.parse(job.updatedAt);
-      if (this.playing || (activeLeaseMs > 0 && !Number.isNaN(ageMs) && ageMs < activeLeaseMs)) {
+      if (this.playing || pbLeaseActive) {
         skippedActiveJobs.push(job.id);
         continue;
       }
       this.jobs.transition(job.id, 'PAUSED', {
         errorCode: 'RESTART_INTERRUPTED',
-        note: 'Playback interrupted by restart; awaiting operator resume.',
+        note: 'Playback lease expired; awaiting operator resume.',
         now
       });
     }
@@ -240,13 +253,88 @@ export class MusicService {
     this.logger.info('Recovery complete', {
       paused: this.paused,
       uncertainCount: uncertainJobs.length,
+      failedBeforeDispatchCount: failedBeforeDispatchJobs.length,
       skippedActiveCount: skippedActiveJobs.length,
       missingAudioCount: missingAudioJobs.length,
       readyJobs,
       queuedJobs
     });
 
-    return { paused: this.paused, uncertainJobs, skippedActiveJobs, missingAudioJobs, readyJobs, queuedJobs };
+    return {
+      paused: this.paused,
+      uncertainJobs,
+      failedBeforeDispatchJobs,
+      skippedActiveJobs,
+      missingAudioJobs,
+      readyJobs,
+      queuedJobs
+    };
+  }
+
+  getActiveWorkers() {
+    const activeJobs = this.jobs
+      .list({ statuses: ['GENERATING', 'VALIDATING'], limit: 50 })
+      .map((j) => ({
+        jobId: j.id,
+        status: j.status,
+        executionMode: j.executionMode,
+        workerId: j.workerId,
+        leaseExpiresAt: j.leaseExpiresAt,
+        fencingToken: j.fencingToken,
+        dispatchedAt: j.dispatchedAt
+      }));
+    return {
+      generationWorkers: activeJobs,
+      playbackLease: this.jobs.getPlaybackLease()
+    };
+  }
+
+  checkIntegrity() {
+    const missingOrCorruptAudio: Array<{ jobId: string; reason: string }> = [];
+    for (const job of this.jobs.list({ statuses: ['READY'], limit: 200 })) {
+      if (!job.path || !existsSync(job.path)) {
+        missingOrCorruptAudio.push({ jobId: job.id, reason: 'FILE_MISSING' });
+        continue;
+      }
+      if (job.sha256) {
+        try {
+          const actual = createHash('sha256').update(readFileSync(job.path)).digest('hex');
+          if (actual !== job.sha256) {
+            missingOrCorruptAudio.push({ jobId: job.id, reason: 'SHA256_MISMATCH' });
+          }
+        } catch {
+          missingOrCorruptAudio.push({ jobId: job.id, reason: 'FILE_UNREADABLE' });
+        }
+      }
+    }
+    const uncertainReservations = this.jobs.listUncertainReservations();
+    return {
+      ok: missingOrCorruptAudio.length === 0 && uncertainReservations.length === 0,
+      missingOrCorruptAudio,
+      uncertainReservationsCount: uncertainReservations.length,
+      uncertainReservations
+    };
+  }
+
+  getRecoveryDiagnostics() {
+    const nowMs = this.clock().getTime();
+    const expiredGenerationJobs = this.jobs
+      .list({ statuses: ['GENERATING', 'VALIDATING'], limit: 50 })
+      .filter((j) => !j.leaseExpiresAt || Date.parse(j.leaseExpiresAt) <= nowMs)
+      .map((j) => ({
+        jobId: j.id,
+        status: j.status,
+        dispatchedAt: j.dispatchedAt,
+        leaseExpiresAt: j.leaseExpiresAt
+      }));
+    return {
+      probeState: this.getProbeState(),
+      liveLockReason: this.getLiveLockReason(),
+      paused: this.paused,
+      expiredGenerationJobs,
+      playbackLease: this.jobs.getPlaybackLease(),
+      uncertainCount: this.jobs.listUncertainReservations().length
+    };
   }
 
   async handleCommand(envelope: CommandEnvelope): Promise<CommandResult> {
@@ -553,10 +641,21 @@ export class MusicService {
         controller.signal
       );
 
-      this.jobs.transition(claimed.id, 'VALIDATING', {
+      const validating = this.jobs.markValidating({
+        jobId: claimed.id,
+        workerId,
+        fencingToken: claimed.fencingToken,
         providerInteractionId: artifact.optionalProviderInteractionId ?? null,
         now: this.clock().toISOString()
       });
+      if (!validating) {
+        this.logger.warn('Stale worker prevented from entering VALIDATING', {
+          jobId: claimed.id,
+          workerId,
+          fencingToken: claimed.fencingToken
+        });
+        return this.jobs.getById(claimed.id);
+      }
 
       const lockAfterProbe =
         isLiveJob &&
@@ -720,11 +819,22 @@ export class MusicService {
       if (this.playbackHeartbeat) clearInterval(this.playbackHeartbeat);
       this.playbackHeartbeat = setInterval(() => {
         const hbNow = this.clock();
-        this.jobs.renewPlaybackLease({
+        const renewed = this.jobs.renewPlaybackLease({
           ownerId: this.playbackOwnerId,
           leaseExpiresAt: new Date(hbNow.getTime() + playbackLeaseMs).toISOString(),
           now: hbNow.toISOString()
         });
+        if (!renewed) {
+          this.logger.warn('Lost OBS playback lease during playback; relinquishing local control', {
+            jobId: this.activePlaybackJobId,
+            ownerId: this.playbackOwnerId
+          });
+          this.activePlaybackJobId = null;
+          if (this.playbackHeartbeat) {
+            clearInterval(this.playbackHeartbeat);
+            this.playbackHeartbeat = null;
+          }
+        }
       }, 10_000);
       this.playbackHeartbeat.unref?.();
 
@@ -793,6 +903,7 @@ export class MusicService {
   async skip(actorId: string, envelope?: CommandEnvelope): Promise<CommandResult> {
     const activeId = this.activePlaybackJobId;
     await this.playback.stop();
+    this.releasePlaybackControl();
     if (activeId) {
       this.activePlaybackJobId = null;
       const job = this.jobs.getById(activeId);
@@ -817,6 +928,7 @@ export class MusicService {
     const activeId = this.activePlaybackJobId;
     this.activePlaybackJobId = null;
     this.activeAbortController?.abort();
+    this.releasePlaybackControl();
 
     let obsStopFailed = false;
     try {

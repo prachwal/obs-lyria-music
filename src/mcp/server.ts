@@ -132,6 +132,31 @@ export function createMcpServer(deps: { service: MusicService; playback: Playbac
       })
   );
 
+  server.tool(
+    'music_workers',
+    'Inspect active generation workers, fencing tokens, and OBS playback lease owner/expiry',
+    {},
+    async () => runTool(async () => service.getActiveWorkers())
+  );
+
+  server.tool(
+    'music_integrity',
+    'Verify READY audio file integrity (existence + SHA-256) and unresolved UNCERTAIN reservations',
+    {},
+    async () => runTool(async () => service.checkIntegrity())
+  );
+
+  server.tool(
+    'music_recovery',
+    'Inspect recovery diagnostics and optionally execute idempotent recovery',
+    { run: z.boolean().default(false) },
+    async ({ run }) =>
+      runTool(async () => {
+        const recovered = run ? service.recoverAfterRestart() : null;
+        return { diagnostics: service.getRecoveryDiagnostics(), recovered };
+      })
+  );
+
   return server;
 }
 

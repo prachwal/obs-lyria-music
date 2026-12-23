@@ -537,7 +537,22 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
       live: true
     });
     const jobId = enq.job!.id;
-    store.claimQueuedJob({ jobId, attemptId: 'att_live', now: nowRef.current.toISOString() });
+    const claimed = store.claimQueuedJob({
+      jobId,
+      attemptId: 'att_live',
+      workerId: 'w_active',
+      leaseExpiresAt: '2026-12-23T12:06:00.000Z',
+      now: nowRef.current.toISOString()
+    })!;
+    // Simulate post-dispatch crash (dispatchedAt set)
+    expect(
+      store.recordDispatchIntent({
+        jobId,
+        workerId: 'w_active',
+        fencingToken: claimed.fencingToken,
+        now: nowRef.current.toISOString()
+      })
+    ).toBe(true);
 
     // Fresh GENERATING job within lease window MUST NOT be interrupted
     const freshRecovery = service.recoverAfterRestart({ activeLeaseMs: 360_000 });
@@ -739,7 +754,7 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
       now: '2026-12-23T12:05:00.000Z',
       activeLeaseMs: 45_000
     });
-    expect(recovered).toEqual([jobId]);
+    expect(recovered.uncertainJobs).toEqual([jobId]);
     expect(store.getById(jobId)!.fencingToken).toBeGreaterThan(claimed.fencingToken);
 
     // READY job with missing file is flagged in missingAudioJobs
@@ -776,5 +791,132 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
     expect(store.acquirePlaybackLease({ ownerId: 'p2', leaseExpiresAt: exp, now })).toBe(false);
     store.releasePlaybackLease('p1');
     expect(store.acquirePlaybackLease({ ownerId: 'p2', leaseExpiresAt: exp, now })).toBe(true);
+  });
+
+  it('rejects duplicate recordDispatchIntent, rejects expired leases on finalizers, and distinguishes pre-API vs post-API crash', async () => {
+    const nowRef = { current: new Date('2026-12-23T12:00:00.000Z') };
+    const { service, store } = setup({ nowRef });
+
+    // 1. Pre-API crash: claimed but NEVER dispatched -> FAILED + RELEASED, live stays unlocked
+    const preEnq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'crash before api',
+      mode: 'vocal',
+      live: true
+    });
+    const preId = preEnq.job!.id;
+    const preClaim = store.claimQueuedJob({
+      jobId: preId,
+      attemptId: 'att_pre',
+      workerId: 'w_pre',
+      leaseExpiresAt: '2026-12-23T12:00:45.000Z',
+      now: '2026-12-23T12:00:00.000Z'
+    })!;
+
+    // Expired lease rejected by markValidating, failGeneration, markUncertain, completeGeneration
+    expect(
+      store.markValidating({
+        jobId: preId,
+        workerId: 'w_pre',
+        fencingToken: preClaim.fencingToken,
+        providerInteractionId: null,
+        now: '2026-12-23T12:01:00.000Z'
+      })
+    ).toBeNull();
+    expect(
+      store.failGeneration({
+        jobId: preId,
+        workerId: 'w_pre',
+        fencingToken: preClaim.fencingToken,
+        isLive: true,
+        errorCode: 'PROVIDER_ERROR',
+        note: 'expired',
+        now: '2026-12-23T12:01:00.000Z'
+      })
+    ).toBeNull();
+
+    // Recovery after lease expiry without dispatchedAt -> FAILED + RELEASED + live NOT locked
+    nowRef.current = new Date('2026-12-23T12:02:00.000Z');
+    const recPre = service.recoverAfterRestart();
+    expect(recPre.failedBeforeDispatchJobs).toContain(preId);
+    expect(recPre.uncertainJobs).toHaveLength(0);
+    expect(store.getById(preId)?.status).toBe('FAILED');
+    expect(store.getReservation(preId)?.status).toBe('RELEASED');
+    expect(service.getLiveLockReason()).toBeNull();
+
+    // 2. Duplicate recordDispatchIntent is rejected
+    const dupEnq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'single dispatch',
+      mode: 'vocal',
+      live: true
+    });
+    const dupId = dupEnq.job!.id;
+    const dupClaim = store.claimQueuedJob({
+      jobId: dupId,
+      attemptId: 'att_dup',
+      workerId: 'w_dup',
+      leaseExpiresAt: '2026-12-23T12:05:00.000Z',
+      now: '2026-12-23T12:02:10.000Z'
+    })!;
+    expect(
+      store.recordDispatchIntent({
+        jobId: dupId,
+        workerId: 'w_dup',
+        fencingToken: dupClaim.fencingToken,
+        now: '2026-12-23T12:02:11.000Z'
+      })
+    ).toBe(true);
+    expect(
+      store.recordDispatchIntent({
+        jobId: dupId,
+        workerId: 'w_dup',
+        fencingToken: dupClaim.fencingToken,
+        now: '2026-12-23T12:02:12.000Z'
+      })
+    ).toBe(false);
+
+    // Diagnostics helpers work cleanly
+    expect(service.getActiveWorkers().generationWorkers).toHaveLength(1);
+    expect(service.checkIntegrity().ok).toBe(true);
+    expect(service.getRecoveryDiagnostics().probeState).toBe('FIRST_PROBE_PENDING');
+  });
+
+  it('releases OBS playback lease immediately on skip() and stop()', async () => {
+    const { service, store } = setup();
+    const mockEnq = await service.enqueueGeneration({
+      source: 'mcp',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'lease release test',
+      mode: 'vocal',
+      live: false
+    });
+    const ready = await service.processNextGeneration(mockEnq.job?.id);
+    await service.playJob(ready!.id);
+    expect(store.getPlaybackLease().ownerId).not.toBeNull();
+
+    await service.skip('op');
+    expect(store.getPlaybackLease().ownerId).toBeNull();
+
+    // Re-play another job and verify stop() also releases playback lease
+    const mockEnq2 = await service.enqueueGeneration({
+      source: 'mcp',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'stop lease test',
+      mode: 'vocal',
+      live: false
+    });
+    const ready2 = await service.processNextGeneration(mockEnq2.job?.id);
+    await service.playJob(ready2!.id);
+    expect(store.getPlaybackLease().ownerId).not.toBeNull();
+
+    await service.stop('op');
+    expect(store.getPlaybackLease().ownerId).toBeNull();
   });
 });
