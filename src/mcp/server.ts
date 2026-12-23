@@ -68,7 +68,7 @@ export function createMcpServer(deps: { service: MusicService; playback: Playbac
           mode,
           live
         });
-        const generated = await service.processNextGeneration();
+        const generated = res.job ? await service.processNextGeneration(res.job.id) : null;
         return { enqueue: res, job: generated ?? res.job };
       })
   );

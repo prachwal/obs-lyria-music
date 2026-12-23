@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { assertLocalObsUrl, loadEnv, parseConfig } from '../../src/core/config.js';
+import { assertLocalObsUrl, loadEnv, parseConfig, parseJsonNoDuplicateKeys } from '../../src/core/config.js';
 
 describe('config', () => {
   it('defaults to safe mock mode with paid generation disabled', () => {
@@ -29,5 +30,15 @@ describe('config', () => {
     const env = loadEnv({});
     expect(env.obsWsUrl).toBe('ws://127.0.0.1:4455');
     expect(env.geminiApiKey).toBeUndefined();
+  });
+
+  it('parses config.example.json strictly without duplicate keys', () => {
+    const raw = readFileSync('config.example.json', 'utf8');
+    const parsed = parseConfig(parseJsonNoDuplicateKeys(raw));
+    expect(parsed.billing.requireProjectBinding).toBe(true);
+    expect(parsed.billing.allowCashFallback).toBe(false);
+    expect(parsed.billing.allowAutoTopUp).toBe(false);
+    expect(() => parseConfig({ billing: { unknownFlag: true } })).toThrow();
+    expect(() => parseConfig({ billing: { requireProjectBinding: false } })).toThrow();
   });
 });

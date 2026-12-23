@@ -133,6 +133,41 @@ describe('BillingGuard (#13 credit-only, fail-closed)', () => {
     ).toBe('BILLING_INSUFFICIENT_FUNDS');
   });
 
+  it('rejects future observedAt, expiresAt <= observedAt, and locked/reconciliation states', () => {
+    expect(
+      makeGuard({
+        geminiApiKey: apiKey,
+        geminiProjectId: projectId,
+        confirmation: makeConfirmation({ observedAt: '2026-12-23T15:00:00.000Z' })
+      }).guard.evaluate({ requestedLive: true }).reasonCode
+    ).toBe('BILLING_BLOCKED');
+
+    expect(
+      makeGuard({
+        geminiApiKey: apiKey,
+        geminiProjectId: projectId,
+        confirmation: makeConfirmation({
+          observedAt: '2026-12-23T11:00:00.000Z',
+          expiresAt: '2026-12-23T11:00:00.000Z'
+        })
+      }).guard.evaluate({ requestedLive: true }).reasonCode
+    ).toBe('BILLING_BLOCKED');
+
+    expect(
+      makeGuard({ geminiApiKey: apiKey, geminiProjectId: projectId }).guard.evaluate({
+        requestedLive: true,
+        probeState: 'RECONCILIATION_REQUIRED'
+      }).reasonCode
+    ).toBe('BILLING_BLOCKED');
+
+    expect(
+      makeGuard({ geminiApiKey: apiKey, geminiProjectId: projectId }).guard.evaluate({
+        requestedLive: true,
+        liveLockReason: 'previous_timeout'
+      }).reasonCode
+    ).toBe('BILLING_BLOCKED');
+  });
+
   it('allows live request when all credit-only preflight checks pass', () => {
     const { guard } = makeGuard({
       geminiApiKey: apiKey,

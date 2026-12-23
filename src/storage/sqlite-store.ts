@@ -15,7 +15,7 @@ import type {
   JobStatus
 } from '../core/types.js';
 
-const SCHEMA_VERSION = '1';
+const SCHEMA_VERSION = '2';
 
 export class SqliteStore implements JobRepository, BudgetRepository {
   private readonly db: DatabaseSync;
@@ -48,6 +48,7 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         actorId TEXT NOT NULL,
         prompt TEXT NOT NULL,
         mode TEXT NOT NULL,
+        executionMode TEXT NOT NULL DEFAULT 'mock',
         model TEXT NOT NULL,
         status TEXT NOT NULL,
         createdAt TEXT NOT NULL,
@@ -93,6 +94,12 @@ export class SqliteStore implements JobRepository, BudgetRepository {
 
       CREATE INDEX IF NOT EXISTS idx_job_events_jobId ON job_events(jobId, id);
     `);
+
+    // Safe migration for v1 databases: existing jobs without executionMode default to 'mock'.
+    const cols = this.db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'executionMode')) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN executionMode TEXT NOT NULL DEFAULT 'mock';");
+    }
 
     this.setSetting('schema_version', SCHEMA_VERSION);
   }
@@ -158,8 +165,8 @@ export class SqliteStore implements JobRepository, BudgetRepository {
       this.db
         .prepare(
           `INSERT INTO jobs (
-            id, dedupKey, source, actorId, prompt, mode, model, status, createdAt, updatedAt
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`
+            id, dedupKey, source, actorId, prompt, mode, executionMode, model, status, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`
         )
         .run(
           input.id,
@@ -168,6 +175,7 @@ export class SqliteStore implements JobRepository, BudgetRepository {
           input.actorId,
           input.prompt,
           input.mode,
+          input.executionMode,
           input.model,
           input.now,
           input.now
@@ -303,6 +311,40 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         throw new Error('Failed to load updated job');
       }
       return updated;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  claimQueuedJob(options: { jobId?: string; attemptId: string; now: string }): JobRecord | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = options.jobId
+        ? (this.db
+            .prepare("SELECT * FROM jobs WHERE id = ? AND status = 'QUEUED' LIMIT 1")
+            .get(options.jobId) as Record<string, unknown> | undefined)
+        : (this.db
+            .prepare("SELECT * FROM jobs WHERE status = 'QUEUED' ORDER BY createdAt ASC LIMIT 1")
+            .get() as Record<string, unknown> | undefined);
+      if (!row) {
+        this.db.exec('COMMIT;');
+        return null;
+      }
+      const id = String(row.id);
+      this.db
+        .prepare(
+          "UPDATE jobs SET status = 'GENERATING', attemptId = ?, updatedAt = ? WHERE id = ? AND status = 'QUEUED'"
+        )
+        .run(options.attemptId, options.now, id);
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, 'QUEUED', 'GENERATING', ?, NULL, 'claimed')`
+        )
+        .run(id, options.now);
+      this.db.exec('COMMIT;');
+      return this.getById(id);
     } catch (error) {
       this.db.exec('ROLLBACK;');
       throw error;
@@ -457,6 +499,7 @@ function mapJobRow(row: Record<string, unknown>): JobRecord {
     actorId: String(row.actorId),
     prompt: String(row.prompt),
     mode: String(row.mode) as JobRecord['mode'],
+    executionMode: row.executionMode === 'live' ? 'live' : 'mock',
     model: String(row.model),
     status: String(row.status) as JobStatus,
     createdAt: String(row.createdAt),

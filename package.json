@@ -13,6 +13,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "tsc -p tsconfig.json --noEmit && node --input-type=module -e \"import { readFileSync } from 'node:fs'; import { parseJsonNoDuplicateKeys, parseConfig } from './dist/core/config.js'; parseConfig(parseJsonNoDuplicateKeys(readFileSync('config.example.json','utf8'))); console.log('lint OK');\"",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:contract": "vitest run tests/contract",

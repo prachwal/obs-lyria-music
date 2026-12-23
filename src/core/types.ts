@@ -1,5 +1,9 @@
 export type MusicMode = 'vocal' | 'instrumental';
 
+export type ExecutionMode = 'mock' | 'live';
+
+export type ProbeState = 'FIRST_PROBE_PENDING' | 'RECONCILIATION_REQUIRED' | 'VERIFIED';
+
 export type JobStatus =
   | 'QUEUED'
   | 'GENERATING'
@@ -63,6 +67,7 @@ export interface JobRecord {
   actorId: string;
   prompt: string;
   mode: MusicMode;
+  executionMode: ExecutionMode;
   model: string;
   status: JobStatus;
   createdAt: string;
@@ -187,6 +192,7 @@ export interface EnqueueJobInput {
   actorId: string;
   prompt: string;
   mode: MusicMode;
+  executionMode: ExecutionMode;
   model: string;
   dayUtc: string;
   monthUtc: string;
@@ -233,6 +239,7 @@ export interface JobRepository {
       now?: string;
     }
   ): JobRecord;
+  claimQueuedJob(options: { jobId?: string; attemptId: string; now: string }): JobRecord | null;
   getEvents(jobId: string): JobEventRecord[];
   countByStatuses(statuses: JobStatus[]): number;
   getLastActorRequestTime(actorId: string): string | null;
@@ -283,6 +290,9 @@ export interface HealthReport {
   billing: {
     policy: string;
     failClosed: boolean;
+    probeState: ProbeState;
+    liveLocked: boolean;
+    liveLockReason: string | null;
     hasGeminiKey: boolean;
     projectBinding: 'matched' | 'mismatched' | 'unknown';
     confirmationStatus: 'valid' | 'missing' | 'expired' | 'invalid';

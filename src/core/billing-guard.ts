@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import type { AppConfig, AppEnv } from './config.js';
-import type { BillingConfirmation, BillingDecision, BudgetRepository } from './types.js';
+import type { BillingConfirmation, BillingDecision, BudgetRepository, ProbeState } from './types.js';
 
 const BillingConfirmationSchema = z.object({
   projectId: z.string().min(1),
@@ -32,6 +32,14 @@ export interface BillingGuardInspection {
   projectBinding: 'matched' | 'mismatched' | 'unknown';
   confirmationStatus: 'valid' | 'missing' | 'expired' | 'invalid';
   confirmation: BillingConfirmation | null;
+}
+
+export interface BillingEvaluateOptions {
+  requestedLive: boolean;
+  estimatedCostUsdCents?: number;
+  existingReservationCents?: number;
+  probeState?: ProbeState;
+  liveLockReason?: string | null;
 }
 
 export class BillingGuard {
@@ -83,11 +91,22 @@ export class BillingGuard {
     const expiresMs = Date.parse(loaded.expiresAt);
     const maxAgeMs = this.config.billing.confirmationTtlHours * 3600 * 1000;
 
-    const expired =
+    // Reject malformed dates, observedAt in the future, or expiresAt <= observedAt.
+    if (
       Number.isNaN(observedMs) ||
       Number.isNaN(expiresMs) ||
-      nowMs > expiresMs ||
-      nowMs - observedMs > maxAgeMs;
+      observedMs > nowMs ||
+      expiresMs <= observedMs
+    ) {
+      return {
+        hasGeminiKey,
+        projectBinding: 'unknown',
+        confirmationStatus: 'invalid',
+        confirmation: null
+      };
+    }
+
+    const expired = nowMs > expiresMs || nowMs - observedMs > maxAgeMs;
 
     let projectBinding: 'matched' | 'mismatched' | 'unknown' = 'unknown';
     if (this.env.geminiProjectId) {
@@ -103,17 +122,22 @@ export class BillingGuard {
     };
   }
 
-  evaluate(options: { requestedLive: boolean; estimatedCostUsdCents?: number }): BillingDecision {
+  evaluate(options: BillingEvaluateOptions): BillingDecision {
     const now = this.clock();
     const dayUtc = utcDayKey(now);
     const monthUtc = utcMonthKey(now);
     const summary = this.budgetRepo.getSummary(dayUtc, monthUtc);
     const costCents = options.estimatedCostUsdCents ?? this.config.google.costPerRequestUsdCents;
+    const ownReservation = Math.max(0, options.existingReservationCents ?? 0);
 
     const dailyReserved =
       summary.dailyReservedUsdCents + summary.dailySpentUsdCents + summary.dailyUncertainUsdCents;
     const monthlyReserved =
       summary.monthlyReservedUsdCents + summary.monthlySpentUsdCents + summary.monthlyUncertainUsdCents;
+
+    const effectiveDailyReserved = Math.max(0, dailyReserved - ownReservation);
+    const effectiveMonthlyReserved = Math.max(0, monthlyReserved - ownReservation);
+    const effectiveDailyRequests = ownReservation > 0 ? Math.max(0, summary.dailyRequests - 1) : summary.dailyRequests;
 
     if (!options.requestedLive || this.config.mode === 'mock') {
       return {
@@ -126,6 +150,28 @@ export class BillingGuard {
         monthlyReservedUsdCents: monthlyReserved,
         dailyRequests: summary.dailyRequests
       };
+    }
+
+    if (options.liveLockReason) {
+      return deny(
+        'BILLING_BLOCKED',
+        `Live worker jest trwale zablokowany do rekonsyliacji operatora: ${options.liveLockReason}`,
+        costCents,
+        dailyReserved,
+        monthlyReserved,
+        summary.dailyRequests
+      );
+    }
+
+    if (options.probeState === 'RECONCILIATION_REQUIRED') {
+      return deny(
+        'BILLING_BLOCKED',
+        'Wymagana ręczna rekonsyliacja poprzedniego wywołania live w Cloud Billing przed kolejnym testem.',
+        costCents,
+        dailyReserved,
+        monthlyReserved,
+        summary.dailyRequests
+      );
     }
 
     if (!this.config.allowPaidGeneration) {
@@ -166,7 +212,7 @@ export class BillingGuard {
     if (inspection.confirmationStatus === 'invalid') {
       return deny(
         'BILLING_BLOCKED',
-        'Plik potwierdzenia kredytów ma nieprawidłowy format (fail-closed).',
+        'Plik potwierdzenia kredytów ma nieprawidłowy format lub daty (observedAt/expiresAt, fail-closed).',
         costCents,
         dailyReserved,
         monthlyReserved,
@@ -185,7 +231,8 @@ export class BillingGuard {
       );
     }
 
-    if (this.config.billing.requireProjectBinding && inspection.projectBinding !== 'matched') {
+    // Project binding is ALWAYS mandatory (cannot be disabled by config).
+    if (inspection.projectBinding !== 'matched') {
       return deny(
         'BILLING_PROJECT_MISMATCH',
         'Brak zgodnego powiązania GEMINI_PROJECT_ID z projektem z potwierdzenia Cloud Billing.',
@@ -208,14 +255,29 @@ export class BillingGuard {
       );
     }
 
+    if (
+      this.config.billing.requireFirstProbeReconciliation &&
+      options.probeState === 'FIRST_PROBE_PENDING' &&
+      costCents > this.config.billing.firstProbeMaxUsdCents
+    ) {
+      return deny(
+        'BILLING_BLOCKED',
+        `Koszt pierwszego probe (${costCents} centów) przekracza limit (${this.config.billing.firstProbeMaxUsdCents} centów).`,
+        costCents,
+        dailyReserved,
+        monthlyReserved,
+        summary.dailyRequests
+      );
+    }
+
     const maxDailyRequests = Math.min(
       this.config.billing.maxRequestsPerDay,
       this.config.queue.maxRequestsPerDay
     );
-    if (summary.dailyRequests + 1 > maxDailyRequests) {
+    if (effectiveDailyRequests + 1 > maxDailyRequests) {
       return deny(
         'DAILY_LIMIT_EXCEEDED',
-        `Przekroczono dzienny limit zapytań (${summary.dailyRequests}/${maxDailyRequests}).`,
+        `Przekroczono dzienny limit zapytań (${effectiveDailyRequests}/${maxDailyRequests}).`,
         costCents,
         dailyReserved,
         monthlyReserved,
@@ -227,10 +289,10 @@ export class BillingGuard {
       this.config.billing.maxDailyUsdCents,
       this.config.queue.maxDailyUsdCents
     );
-    if (dailyReserved + costCents > maxDailyCents) {
+    if (effectiveDailyReserved + costCents > maxDailyCents) {
       return deny(
         'DAILY_LIMIT_EXCEEDED',
-        `Przekroczono dzienny budżet (${dailyReserved + costCents}/${maxDailyCents} centów USD).`,
+        `Przekroczono dzienny budżet (${effectiveDailyReserved + costCents}/${maxDailyCents} centów USD).`,
         costCents,
         dailyReserved,
         monthlyReserved,
@@ -238,10 +300,10 @@ export class BillingGuard {
       );
     }
 
-    if (monthlyReserved + costCents > this.config.billing.maxMonthlyUsdCents) {
+    if (effectiveMonthlyReserved + costCents > this.config.billing.maxMonthlyUsdCents) {
       return deny(
         'MONTHLY_LIMIT_EXCEEDED',
-        `Przekroczono miesięczny budżet (${monthlyReserved + costCents}/${this.config.billing.maxMonthlyUsdCents} centów USD).`,
+        `Przekroczono miesięczny budżet (${effectiveMonthlyReserved + costCents}/${this.config.billing.maxMonthlyUsdCents} centów USD).`,
         costCents,
         dailyReserved,
         monthlyReserved,
@@ -249,7 +311,7 @@ export class BillingGuard {
       );
     }
 
-    const remainingCredit = inspection.confirmation.availableCreditUsdCents - monthlyReserved;
+    const remainingCredit = inspection.confirmation.availableCreditUsdCents - effectiveMonthlyReserved;
     if (remainingCredit < costCents) {
       return deny(
         'BILLING_INSUFFICIENT_FUNDS',

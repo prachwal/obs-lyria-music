@@ -13,6 +13,7 @@ import type {
   ChatPort,
   CommandEnvelope,
   CommandSource,
+  ExecutionMode,
   HealthReport,
   JobEventRecord,
   JobRecord,
@@ -22,6 +23,7 @@ import type {
   OverlayState,
   PlaybackEndedEvent,
   PlaybackPort,
+  ProbeState,
   Role
 } from './types.js';
 
@@ -31,6 +33,7 @@ export interface MusicServiceDependencies {
   budget: BudgetRepository;
   billingGuard: BillingGuard;
   provider: MusicProvider;
+  liveProvider?: MusicProvider;
   audioStorage: AudioStorage;
   playback: PlaybackPort;
   chat?: ChatPort;
@@ -51,7 +54,8 @@ export class MusicService {
   private readonly jobs: JobRepository;
   private readonly budget: BudgetRepository;
   private readonly billingGuard: BillingGuard;
-  private readonly provider: MusicProvider;
+  private readonly mockProvider: MusicProvider;
+  private readonly liveProvider?: MusicProvider;
   private readonly audioStorage: AudioStorage;
   private readonly playback: PlaybackPort;
   private readonly chat?: ChatPort;
@@ -71,7 +75,14 @@ export class MusicService {
     this.jobs = deps.jobs;
     this.budget = deps.budget;
     this.billingGuard = deps.billingGuard;
-    this.provider = deps.provider;
+    // Per-job executionMode decides which provider runs; mock NEVER calls liveProvider.
+    if (deps.provider.isPaid) {
+      this.liveProvider = deps.liveProvider ?? deps.provider;
+      this.mockProvider = deps.provider;
+    } else {
+      this.mockProvider = deps.provider;
+      this.liveProvider = deps.liveProvider;
+    }
     this.audioStorage = deps.audioStorage;
     this.playback = deps.playback;
     this.chat = deps.chat;
@@ -94,7 +105,44 @@ export class MusicService {
     this.activeAbortController = null;
   }
 
-  recoverAfterRestart(): { paused: boolean; uncertainJobs: string[]; readyJobs: number; queuedJobs: number } {
+  getProbeState(): ProbeState {
+    const raw = this.jobs.getSetting('probe_state');
+    if (raw === 'VERIFIED' || raw === 'RECONCILIATION_REQUIRED' || raw === 'FIRST_PROBE_PENDING') {
+      return raw;
+    }
+    return 'FIRST_PROBE_PENDING';
+  }
+
+  getLiveLockReason(): string | null {
+    const raw = this.jobs.getSetting('live_lock_reason');
+    return raw && raw.length > 0 ? raw : null;
+  }
+
+  lockLiveGeneration(reason: string): void {
+    this.jobs.setSetting('live_lock_reason', reason);
+    this.jobs.setSetting('probe_state', 'RECONCILIATION_REQUIRED');
+    this.logger.error('Live generation locked pending operator reconciliation', { reason });
+  }
+
+  reconcileLiveLock(actorId: string, nextProbeState: ProbeState = 'VERIFIED', note?: string): void {
+    const now = this.clock().toISOString();
+    this.jobs.setSetting('live_lock_reason', '');
+    this.jobs.setSetting('probe_state', nextProbeState);
+    this.jobs.setSetting('last_reconciled_at', now);
+    this.jobs.setSetting('last_reconciled_by', actorId);
+    this.logger.info('Live generation lock reconciled by operator', {
+      actorId,
+      nextProbeState,
+      note
+    });
+  }
+
+  recoverAfterRestart(): {
+    paused: boolean;
+    uncertainJobs: string[];
+    readyJobs: number;
+    queuedJobs: number;
+  } {
     const now = this.clock().toISOString();
     const uncertainJobs: string[] = [];
 
@@ -104,7 +152,10 @@ export class MusicService {
         note: 'Interrupted during generation; manual billing check required.',
         now
       });
-      this.budget.updateReservationStatus(job.id, 'UNCERTAIN', now);
+      if (job.executionMode === 'live') {
+        this.budget.updateReservationStatus(job.id, 'UNCERTAIN', now);
+        this.lockLiveGeneration(`restart_interrupted:${job.id}`);
+      }
       uncertainJobs.push(job.id);
     }
 
@@ -203,10 +254,13 @@ export class MusicService {
     mode: MusicMode;
     live?: boolean;
   }): Promise<CommandResult> {
-    assertAuthorized(input.roles, this.config.twitch.allowedRoles, input.mode === 'vocal' ? 'song' : 'instrumental');
+    assertAuthorized(
+      input.roles,
+      this.config.twitch.allowedRoles,
+      input.mode === 'vocal' ? 'song' : 'instrumental'
+    );
     const cleanedPrompt = validatePrompt(input.prompt, this.config.twitch.maxPromptChars);
 
-    // Cooldown check for chat/non-system requests.
     if (input.source === 'twitch' && this.config.twitch.cooldownSeconds > 0) {
       const lastIso = this.jobs.getLastActorRequestTime(input.actorId);
       if (lastIso) {
@@ -225,7 +279,9 @@ export class MusicService {
     const requestedLive = input.live === true;
     const billingDecision = this.billingGuard.evaluate({
       requestedLive,
-      estimatedCostUsdCents: this.config.google.costPerRequestUsdCents
+      estimatedCostUsdCents: this.config.google.costPerRequestUsdCents,
+      probeState: this.getProbeState(),
+      liveLockReason: this.getLiveLockReason()
     });
 
     if (!billingDecision.allowed) {
@@ -236,11 +292,14 @@ export class MusicService {
       );
     }
 
+    const executionMode: ExecutionMode = billingDecision.mode;
     const now = this.clock();
     const nowIso = now.toISOString();
     const jobId = `job_${randomUUID().slice(0, 8)}`;
-    const dedupKey = input.eventId ? `${input.source}:${input.eventId}` : `${input.source}:${randomUUID()}`;
-    const reserveBudget = billingDecision.mode === 'live';
+    const dedupKey = input.eventId
+      ? `${input.source}:${input.eventId}`
+      : `${input.source}:${randomUUID()}`;
+    const reserveBudget = executionMode === 'live';
 
     const job = this.jobs.enqueueWithBudget({
       id: jobId,
@@ -249,6 +308,7 @@ export class MusicService {
       actorId: input.actorId,
       prompt: cleanedPrompt,
       mode: input.mode,
+      executionMode,
       model: this.config.google.model,
       dayUtc: utcDayKey(now),
       monthUtc: utcMonthKey(now),
@@ -271,53 +331,105 @@ export class MusicService {
     this.logger.info('Job enqueued', {
       jobId: job.id,
       mode: job.mode,
+      executionMode: job.executionMode,
       source: job.source,
       prompt: job.prompt,
-      billingMode: billingDecision.mode,
       queueDepth
     });
 
     return {
       accepted: true,
       job,
-      message: `Przyjęto ${job.id} (${job.mode === 'vocal' ? 'wokal' : 'instrumental'}), pozycja w kolejce: ${queueDepth}.`
+      message: `Przyjęto ${job.id} (${job.mode === 'vocal' ? 'wokal' : 'instrumental'}, ${job.executionMode}), pozycja w kolejce: ${queueDepth}.`
     };
   }
 
-  async processNextGeneration(): Promise<JobRecord | null> {
-    if (this.generating) return null;
-    const next = this.jobs.list({ statuses: ['QUEUED'], limit: 1 })[0];
-    if (!next) return null;
+  async processNextGeneration(targetJobId?: string): Promise<JobRecord | null> {
+    // Panic stop halts ALL further generation dispatches until operator resumes.
+    if (this.generating || this.paused) return null;
+
+    const attemptId = `att_${randomUUID().slice(0, 8)}`;
+    const claimed = this.jobs.claimQueuedJob({
+      jobId: targetJobId,
+      attemptId,
+      now: this.clock().toISOString()
+    });
+    if (!claimed) return null;
 
     this.generating = true;
-    const attemptId = `att_${randomUUID().slice(0, 8)}`;
     const controller = new AbortController();
     this.activeAbortController = controller;
+    let dispatchedToPaidProvider = false;
+    const isLiveJob = claimed.executionMode === 'live';
 
     try {
-      const nowIso = this.clock().toISOString();
-      this.jobs.transition(next.id, 'GENERATING', { attemptId, now: nowIso });
+      let providerToUse: MusicProvider;
 
-      const artifact = await this.provider.generate(
+      if (!isLiveJob) {
+        // Guaranteed mock execution: NEVER touches liveProvider regardless of config.mode.
+        if (this.mockProvider.isPaid) {
+          throw new AppError(
+            'BILLING_BLOCKED',
+            'Refusing to run mock job on a paid provider (fail-closed).',
+            { status: 403 }
+          );
+        }
+        providerToUse = this.mockProvider;
+      } else {
+        if (!this.liveProvider) {
+          throw new AppError(
+            'BILLING_BLOCKED',
+            'Live provider is not configured (fail-closed).',
+            { status: 403 }
+          );
+        }
+        const reservation = this.budget.getReservation(claimed.id);
+        if (!reservation || reservation.status !== 'RESERVED') {
+          throw new AppError(
+            'BILLING_BLOCKED',
+            'Missing valid RESERVED budget entry at dispatch time (fail-closed).',
+            { status: 403 }
+          );
+        }
+        // Re-check BillingGuard IMMEDIATELY before dispatch (TTL, lock, probe, key, project, balance).
+        const dispatchCheck = this.billingGuard.evaluate({
+          requestedLive: true,
+          estimatedCostUsdCents: reservation.amountUsdCents,
+          existingReservationCents: reservation.amountUsdCents,
+          probeState: this.getProbeState(),
+          liveLockReason: this.getLiveLockReason()
+        });
+        if (!dispatchCheck.allowed) {
+          throw new AppError(
+            dispatchCheck.reasonCode as AppError['code'],
+            dispatchCheck.message,
+            { status: 403 }
+          );
+        }
+        providerToUse = this.liveProvider;
+        dispatchedToPaidProvider = true;
+      }
+
+      const artifact = await providerToUse.generate(
         {
-          jobId: next.id,
-          prompt: next.prompt,
-          mode: next.mode,
+          jobId: claimed.id,
+          prompt: claimed.prompt,
+          mode: claimed.mode,
           language: this.config.google.language,
           targetDurationSec: this.config.google.defaultDurationSec,
-          model: next.model,
-          createdAt: next.createdAt
+          model: claimed.model,
+          createdAt: claimed.createdAt
         },
         controller.signal
       );
 
-      this.jobs.transition(next.id, 'VALIDATING', {
+      this.jobs.transition(claimed.id, 'VALIDATING', {
         providerInteractionId: artifact.optionalProviderInteractionId ?? null,
         now: this.clock().toISOString()
       });
 
-      const persisted = await this.audioStorage.persist(artifact, next.id);
-      const ready = this.jobs.transition(next.id, 'READY', {
+      const persisted = await this.audioStorage.persist(artifact, claimed.id);
+      const ready = this.jobs.transition(claimed.id, 'READY', {
         path: persisted.absolutePath,
         sha256: persisted.sha256,
         mime: persisted.mime,
@@ -328,13 +440,13 @@ export class MusicService {
         now: this.clock().toISOString()
       });
 
-      const reservation = this.budget.getReservation(next.id);
-      if (reservation) {
-        this.budget.updateReservationStatus(next.id, 'SPENT', this.clock().toISOString());
+      if (isLiveJob) {
+        this.budget.updateReservationStatus(claimed.id, 'SPENT', this.clock().toISOString());
       }
 
       this.logger.info('Job generated and validated', {
         jobId: ready.id,
+        executionMode: ready.executionMode,
         bytes: ready.sizeBytes,
         durationMs: ready.durationMs,
         sha256: ready.sha256
@@ -344,27 +456,53 @@ export class MusicService {
     } catch (error) {
       const now = this.clock().toISOString();
       const errCode = isAppError(error) ? error.code : 'PROVIDER_ERROR';
-      const isUncertain =
-        errCode === 'PROVIDER_UNCERTAIN' ||
-        errCode === 'PROVIDER_TIMEOUT' ||
-        (this.provider.isPaid && !isAppError(error));
 
-      const current = this.jobs.getById(next.id);
+      // Once a paid request has been dispatched, ANY ambiguous or post-response error
+      // (including audio validation/storage errors) MUST stay UNCERTAIN and lock live.
+      const isUncertain =
+        dispatchedToPaidProvider &&
+        (errCode === 'PROVIDER_UNCERTAIN' ||
+          errCode === 'PROVIDER_TIMEOUT' ||
+          errCode === 'PROVIDER_NO_AUDIO' ||
+          errCode === 'AUDIO_INVALID' ||
+          errCode === 'AUDIO_TOO_LARGE' ||
+          errCode === 'AUDIO_PATH_INVALID' ||
+          !isAppError(error));
+
+      const current = this.jobs.getById(claimed.id);
       if (current && (current.status === 'GENERATING' || current.status === 'VALIDATING')) {
         const target = isUncertain ? 'UNCERTAIN' : 'FAILED';
-        this.jobs.transition(next.id, target, {
+        this.jobs.transition(claimed.id, target, {
           errorCode: errCode,
-          note: isUncertain ? 'Outcome unknown; no automatic retry' : 'Generation failed',
+          note: isUncertain
+            ? 'Paid outcome uncertain after dispatch; live worker locked'
+            : dispatchedToPaidProvider
+              ? 'Provider rejected request before billing'
+              : 'Blocked before dispatch',
           now
         });
-        const reservation = this.budget.getReservation(next.id);
-        if (reservation) {
-          this.budget.updateReservationStatus(next.id, isUncertain ? 'UNCERTAIN' : 'RELEASED', now);
+
+        const reservation = this.budget.getReservation(claimed.id);
+        if (reservation && reservation.status === 'RESERVED') {
+          this.budget.updateReservationStatus(
+            claimed.id,
+            isUncertain ? 'UNCERTAIN' : 'RELEASED',
+            now
+          );
+        }
+
+        if (isUncertain) {
+          this.lockLiveGeneration(`${errCode}:${claimed.id}`);
         }
       }
 
-      this.logger.warn('Generation failed', { jobId: next.id, errorCode: errCode, uncertain: isUncertain });
-      return this.jobs.getById(next.id);
+      this.logger.warn('Generation failed', {
+        jobId: claimed.id,
+        executionMode: claimed.executionMode,
+        errorCode: errCode,
+        uncertain: isUncertain
+      });
+      return this.jobs.getById(claimed.id);
     } finally {
       this.generating = false;
       this.activeAbortController = null;
@@ -450,7 +588,6 @@ export class MusicService {
   async handlePlaybackEnded(event: PlaybackEndedEvent): Promise<void> {
     if (!this.activePlaybackJobId) return;
     if (event.jobId && event.jobId !== this.activePlaybackJobId) {
-      // Ignore stale events from previous jobs.
       return;
     }
     const jobId = this.activePlaybackJobId;
@@ -482,7 +619,9 @@ export class MusicService {
         });
       }
     }
-    const msg = activeId ? `Pominięto utwór ${activeId}.` : 'Brak aktywnego utworu do pominięcia.';
+    const msg = activeId
+      ? `Pominięto utwór ${activeId}.`
+      : 'Brak aktywnego utworu do pominięcia.';
     await this.safeReply(envelope, msg);
     this.logger.info('Skip executed', { actorId, skippedJobId: activeId });
     return { accepted: true, message: msg };
@@ -495,12 +634,14 @@ export class MusicService {
     this.activePlaybackJobId = null;
     this.activeAbortController?.abort();
 
+    let obsStopFailed = false;
     try {
       await this.playback.stop();
       if (this.config.overlay.showOnlyWhenPlaying) {
         await this.playback.setIconVisibility?.(false);
       }
     } catch (error) {
+      obsStopFailed = true;
       this.logger.warn('OBS stop returned error during panic stop', {
         error: error instanceof Error ? error.message : String(error)
       });
@@ -510,16 +651,24 @@ export class MusicService {
       const job = this.jobs.getById(activeId);
       if (job && (job.status === 'PLAYING' || job.status === 'STARTING')) {
         this.jobs.transition(job.id, 'CANCELLED', {
-          note: `Panic stop by ${actorId}`,
+          note: obsStopFailed
+            ? `Panic stop requested by ${actorId} (OBS stop failed)`
+            : `Panic stop by ${actorId}`,
           now: this.clock().toISOString()
         });
       }
     }
 
-    const msg = 'STOP: natychmiast zatrzymano muzykę i wstrzymano kolejkę. Operator musi użyć !music resume.';
+    const msg = obsStopFailed
+      ? 'UWAGA: wstrzymano kolejkę, ale zatrzymanie audio w OBS nie powiodło się — wycisz źródło AI Music ręcznie!'
+      : 'STOP: natychmiast zatrzymano muzykę i wstrzymano kolejkę. Operator musi użyć !music resume.';
     await this.safeReply(envelope, msg);
-    this.logger.warn('Panic stop executed', { actorId, stoppedJobId: activeId });
-    return { accepted: true, message: msg };
+    this.logger.warn('Panic stop executed', { actorId, stoppedJobId: activeId, obsStopFailed });
+    return {
+      accepted: !obsStopFailed,
+      message: msg,
+      errorCode: obsStopFailed ? 'OBS_PLAYBACK_FAILED' : undefined
+    };
   }
 
   async resume(actorId: string, envelope?: CommandEnvelope): Promise<CommandResult> {
@@ -563,7 +712,16 @@ export class MusicService {
 
   getQueue(): JobRecord[] {
     return this.jobs.list({
-      statuses: ['QUEUED', 'GENERATING', 'VALIDATING', 'READY', 'STARTING', 'PLAYING', 'PAUSED', 'UNCERTAIN'],
+      statuses: [
+        'QUEUED',
+        'GENERATING',
+        'VALIDATING',
+        'READY',
+        'STARTING',
+        'PLAYING',
+        'PAUSED',
+        'UNCERTAIN'
+      ],
       limit: 50
     });
   }
@@ -605,7 +763,10 @@ export class MusicService {
         updatedAt: nowIso
       };
     }
-    const genJob = this.jobs.list({ statuses: ['GENERATING', 'VALIDATING', 'STARTING'], limit: 1 })[0];
+    const genJob = this.jobs.list({
+      statuses: ['GENERATING', 'VALIDATING', 'STARTING'],
+      limit: 1
+    })[0];
     if (genJob) {
       return {
         status: genJob.status as 'GENERATING' | 'VALIDATING' | 'STARTING',
@@ -633,10 +794,12 @@ export class MusicService {
     const inspection = this.billingGuard.inspect();
     const summary = this.getBudgetSummary();
     const queueDepth = this.jobs.countByStatuses(['QUEUED', 'GENERATING', 'VALIDATING', 'READY']);
+    const liveLockReason = this.getLiveLockReason();
 
-    const obsHealthy = this.config.mode === 'mock' ? true : obsStatus.connected && obsStatus.sourceExists;
+    const obsHealthy =
+      this.config.mode === 'mock' ? true : obsStatus.connected && obsStatus.sourceExists;
     return {
-      status: obsHealthy ? 'ok' : 'degraded',
+      status: obsHealthy && !liveLockReason ? 'ok' : 'degraded',
       mode: this.config.mode,
       allowPaidGeneration: this.config.allowPaidGeneration,
       paused: this.paused,
@@ -651,12 +814,17 @@ export class MusicService {
       billing: {
         policy: this.config.billing.policy,
         failClosed: this.config.billing.failClosed,
+        probeState: this.getProbeState(),
+        liveLocked: Boolean(liveLockReason),
+        liveLockReason,
         hasGeminiKey: inspection.hasGeminiKey,
         projectBinding: inspection.projectBinding,
         confirmationStatus: inspection.confirmationStatus,
         dailyRequests: summary.dailyRequests,
         dailyReservedUsdCents:
-          summary.dailyReservedUsdCents + summary.dailySpentUsdCents + summary.dailyUncertainUsdCents,
+          summary.dailyReservedUsdCents +
+          summary.dailySpentUsdCents +
+          summary.dailyUncertainUsdCents,
         monthlyReservedUsdCents:
           summary.monthlyReservedUsdCents +
           summary.monthlySpentUsdCents +

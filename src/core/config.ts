@@ -29,15 +29,21 @@ export const ConfigSchema = z.object({
     .default({}),
   billing: z
     .object({
-      policy: z.enum(['credit-only']).default('credit-only'),
-      failClosed: z.boolean().default(true),
+      policy: z.literal('credit-only').default('credit-only'),
+      failClosed: z.literal(true).default(true),
+      allowCashFallback: z.literal(false).default(false),
+      allowAutoTopUp: z.literal(false).default(false),
+      pauseOnUncertainCharge: z.literal(true).default(true),
+      requireProjectBinding: z.literal(true).default(true),
+      requireFirstProbeReconciliation: z.literal(true).default(true),
+      firstProbeMaxUsdCents: z.number().int().min(1).max(100).default(10),
       maxDailyUsdCents: z.number().int().min(0).max(100_000).default(100),
       maxMonthlyUsdCents: z.number().int().min(0).max(1_000_000).default(1000),
       maxRequestsPerDay: z.number().int().min(0).max(10_000).default(10),
       confirmationFile: z.string().min(1).default('./data/billing-confirmation.json'),
-      confirmationTtlHours: z.number().int().min(1).max(720).default(24),
-      requireProjectBinding: z.boolean().default(true)
+      confirmationTtlHours: z.number().int().min(1).max(720).default(24)
     })
+    .strict()
     .default({}),
   obs: z
     .object({
@@ -163,6 +169,108 @@ export function parseConfig(raw: unknown): AppConfig {
   return result.data;
 }
 
+export function parseJsonNoDuplicateKeys(content: string): unknown {
+  // Scan JSON tokens strictly to reject duplicate object keys at any nesting depth.
+  let idx = 0;
+  const len = content.length;
+
+  const skipWs = () => {
+    while (idx < len && /\s/.test(content[idx] ?? '')) idx += 1;
+  };
+
+  const readString = (): string => {
+    const start = idx;
+    idx += 1; // opening quote
+    while (idx < len) {
+      const ch = content[idx];
+      if (ch === '\\') {
+        idx += 2;
+        continue;
+      }
+      if (ch === '"') {
+        idx += 1;
+        return JSON.parse(content.slice(start, idx)) as string;
+      }
+      idx += 1;
+    }
+    throw new SyntaxError('Unterminated JSON string');
+  };
+
+  const scanValue = (): void => {
+    skipWs();
+    const ch = content[idx];
+    if (ch === '{') {
+      idx += 1;
+      skipWs();
+      const seen = new Set<string>();
+      if (content[idx] === '}') {
+        idx += 1;
+        return;
+      }
+      while (idx < len) {
+        skipWs();
+        if (content[idx] !== '"') {
+          throw new SyntaxError(`Expected object key at position ${idx}`);
+        }
+        const key = readString();
+        if (seen.has(key)) {
+          throw new AppError('CONFIG_INVALID', `Duplicate JSON key detected in config: "${key}"`, {
+            status: 400
+          });
+        }
+        seen.add(key);
+        skipWs();
+        if (content[idx] !== ':') {
+          throw new SyntaxError(`Expected ':' at position ${idx}`);
+        }
+        idx += 1;
+        scanValue();
+        skipWs();
+        if (content[idx] === ',') {
+          idx += 1;
+          continue;
+        }
+        if (content[idx] === '}') {
+          idx += 1;
+          return;
+        }
+        throw new SyntaxError(`Expected ',' or '}' at position ${idx}`);
+      }
+      throw new SyntaxError('Unterminated JSON object');
+    }
+    if (ch === '[') {
+      idx += 1;
+      skipWs();
+      if (content[idx] === ']') {
+        idx += 1;
+        return;
+      }
+      while (idx < len) {
+        scanValue();
+        skipWs();
+        if (content[idx] === ',') {
+          idx += 1;
+          continue;
+        }
+        if (content[idx] === ']') {
+          idx += 1;
+          return;
+        }
+        throw new SyntaxError(`Expected ',' or ']' at position ${idx}`);
+      }
+      throw new SyntaxError('Unterminated JSON array');
+    }
+    if (ch === '"') {
+      readString();
+      return;
+    }
+    while (idx < len && !/[\s,\]}]/.test(content[idx] ?? '')) idx += 1;
+  };
+
+  scanValue();
+  return JSON.parse(content) as unknown;
+}
+
 export function loadConfigFile(configPath?: string): AppConfig {
   const candidate = configPath ?? (existsSync('config.json') ? 'config.json' : 'config.example.json');
   const resolved = resolve(candidate);
@@ -172,8 +280,9 @@ export function loadConfigFile(configPath?: string): AppConfig {
   const content = readFileSync(resolved, 'utf8');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(content);
+    parsed = parseJsonNoDuplicateKeys(content);
   } catch (error) {
+    if (error instanceof AppError) throw error;
     throw new AppError('CONFIG_INVALID', `Failed to parse config JSON at ${resolved}`, {
       status: 400,
       cause: error

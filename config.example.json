@@ -15,12 +15,17 @@
   "billing": {
     "policy": "credit-only",
     "failClosed": true,
+    "allowCashFallback": false,
+    "allowAutoTopUp": false,
+    "pauseOnUncertainCharge": true,
+    "requireProjectBinding": true,
+    "requireFirstProbeReconciliation": true,
+    "firstProbeMaxUsdCents": 10,
     "maxDailyUsdCents": 100,
     "maxMonthlyUsdCents": 1000,
     "maxRequestsPerDay": 10,
     "confirmationFile": "./data/billing-confirmation.json",
-    "confirmationTtlHours": 24,
-    "requireProjectBinding": true
+    "confirmationTtlHours": 24
   },
   "obs": {
     "inputName": "AI Music",
@@ -73,19 +78,5 @@
     "logLevel": "info",
     "redactPrompts": true,
     "mcpTransport": "stdio"
-  },
-  "billing": {
-    "requireDeveloperCredits": true,
-    "allowUnverifiedLive": false,
-    "allowCashFallback": false,
-    "allowAutoTopUp": false,
-    "creditConfirmationTtlMinutes": 60,
-    "confirmedCreditUsdCents": null,
-    "creditObservedAt": null,
-    "creditExpiresAt": null,
-    "maxMonthlyUsdCents": 1000,
-    "requireFirstProbeReconciliation": true,
-    "firstProbeMaxUsdCents": 10,
-    "pauseOnUncertainCharge": true
   }
 }

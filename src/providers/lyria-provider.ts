@@ -135,14 +135,21 @@ export class LyriaProvider implements MusicProvider {
 
     const extracted = extractAudio(response, this.format);
     if (!extracted.base64) {
-      throw new AppError('PROVIDER_NO_AUDIO', 'Lyria response did not contain audio output.', {
-        status: 502
-      });
+      // HTTP 200 was received, so the model may have already billed this request.
+      throw new AppError(
+        'PROVIDER_UNCERTAIN',
+        'Lyria returned HTTP 200 without audio output. Treating outcome as UNCERTAIN to prevent double billing.',
+        { status: 502 }
+      );
     }
 
-    const bytes = new Uint8Array(Buffer.from(extracted.base64, 'base64'));
-    if (bytes.byteLength === 0) {
-      throw new AppError('PROVIDER_NO_AUDIO', 'Lyria returned empty audio bytes.', { status: 502 });
+    const bytes = decodeStrictBase64(extracted.base64);
+    if (!bytes || bytes.byteLength === 0) {
+      throw new AppError(
+        'PROVIDER_UNCERTAIN',
+        'Lyria returned HTTP 200 with invalid/empty base64 audio. Treating outcome as UNCERTAIN.',
+        { status: 502 }
+      );
     }
 
     return {
@@ -216,6 +223,17 @@ function extractAudio(
   }
 
   return { base64: audioData, mime: audioMime, lyrics };
+}
+
+export function decodeStrictBase64(raw: string): Uint8Array | null {
+  const cleaned = raw.replace(/\s+/g, '');
+  if (cleaned.length === 0 || cleaned.length % 4 !== 0) return null;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) return null;
+  try {
+    return new Uint8Array(Buffer.from(cleaned, 'base64'));
+  } catch {
+    return null;
+  }
 }
 
 function createRestLyriaClient(options: {

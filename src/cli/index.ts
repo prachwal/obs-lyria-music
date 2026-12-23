@@ -56,8 +56,9 @@ export function bootstrapApp(options?: { configPath?: string; forceMock?: boolea
   });
 
   const useMock = options?.forceMock || config.mode === 'mock';
-  const provider = useMock
-    ? new MockMusicProvider()
+  const mockProvider = new MockMusicProvider();
+  const liveProvider = useMock
+    ? undefined
     : new LyriaProvider({
         apiKey: env.geminiApiKey,
         apiVersion: config.google.apiVersion,
@@ -91,7 +92,8 @@ export function bootstrapApp(options?: { configPath?: string; forceMock?: boolea
     jobs: store,
     budget: store,
     billingGuard,
-    provider,
+    provider: mockProvider,
+    liveProvider,
     audioStorage,
     playback,
     chat,
@@ -109,14 +111,28 @@ export function bootstrapApp(options?: { configPath?: string; forceMock?: boolea
     });
   }
 
-  return { config, env, logger, store, billingGuard, audioStorage, provider, playback, chat, overlayServer, service };
+  return {
+    config,
+    env,
+    logger,
+    store,
+    billingGuard,
+    audioStorage,
+    provider: mockProvider,
+    liveProvider,
+    playback,
+    chat,
+    overlayServer,
+    service
+  };
 }
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? 'doctor';
   const arg = process.argv[3];
 
-  const app = bootstrapApp();
+  // test-play is ALWAYS offline mock regardless of config.mode.
+  const app = bootstrapApp({ forceMock: command === 'test-play' });
 
   try {
     switch (command) {
@@ -136,7 +152,7 @@ async function main(): Promise<void> {
         app.service.recoverAfterRestart();
         await app.service.resume('cli-operator');
         const prompt = arg ?? 'Spokojny testowy motyw instrumentalny';
-        await app.service.enqueueGeneration({
+        const enq = await app.service.enqueueGeneration({
           source: 'cli',
           actorId: 'cli-operator',
           roles: ['broadcaster'],
@@ -144,7 +160,7 @@ async function main(): Promise<void> {
           mode: 'instrumental',
           live: false
         });
-        const generated = await app.service.processNextGeneration();
+        const generated = enq.job ? await app.service.processNextGeneration(enq.job.id) : null;
         if (generated?.id && generated.status === 'READY') {
           await app.service.playJob(generated.id);
         }
