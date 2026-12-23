@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+config.json
+data/
+*.mp3
+*.wav
+*.sqlite*
+*.log
+*.part

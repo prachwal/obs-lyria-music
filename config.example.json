@@ -1,0 +1,57 @@
+{
+  "mode": "mock",
+  "allowPaidGeneration": false,
+  "google": {
+    "model": "lyria-4",
+    "apiVersion": "v1beta",
+    "timeoutMs": 300000,
+    "defaultDurationSec": 90,
+    "language": "pl",
+    "format": "audio/mpeg",
+    "maxAudioBytes": 40000000,
+    "maxAudioDurationSec": 310,
+    "costPerRequestUsdCents": 10
+  },
+  "obs": {
+    "inputName": "AI Music",
+    "autoPlay": true,
+    "autoResumeAfterRestart": false,
+    "startTimeoutMs": 10000,
+    "pollIntervalMs": 1000,
+    "volumeDb": null
+  },
+  "twitch": {
+    "enabled": false,
+    "commands": {
+      "song": "!song",
+      "instrumental": "!instrumental",
+      "admin": "!music"
+    },
+    "allowedRoles": [
+      "broadcaster",
+      "moderator"
+    ],
+    "maxPromptChars": 500,
+    "cooldownSeconds": 60
+  },
+  "queue": {
+    "maxPending": 5,
+    "generationConcurrency": 1,
+    "playbackConcurrency": 1,
+    "maxRequestsPerDay": 10,
+    "maxDailyUsdCents": 100,
+    "budgetDayTimezone": "UTC",
+    "requireModeratorApproval": false
+  },
+  "storage": {
+    "dataDirectory": "./data",
+    "audioDirectory": "./data/audio",
+    "database": "./data/music.sqlite",
+    "retentionHours": 24
+  },
+  "diagnostics": {
+    "logLevel": "info",
+    "redactPrompts": true,
+    "mcpTransport": "stdio"
+  }
+}
