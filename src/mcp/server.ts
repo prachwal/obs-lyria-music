@@ -100,6 +100,21 @@ export function createMcpServer(deps: { service: MusicService; playback: Playbac
     runTool(async () => service.getBudgetSummary())
   );
 
+  server.tool(
+    'music_reconcile',
+    'Clear live generation lock after explicit operator reconciliation in Cloud Billing',
+    {
+      confirmReconciled: z.literal(true),
+      nextProbeState: z.enum(['VERIFIED', 'FIRST_PROBE_PENDING']).default('VERIFIED'),
+      note: z.string().max(300).optional()
+    },
+    async ({ nextProbeState, note }) =>
+      runTool(async () => {
+        service.reconcileLiveLock('mcp-operator', nextProbeState, note);
+        return service.getHealth();
+      })
+  );
+
   return server;
 }
 

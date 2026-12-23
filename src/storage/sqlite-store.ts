@@ -329,13 +329,34 @@ export class SqliteStore implements JobRepository, BudgetRepository {
         return null;
       }
 
-      const row = options.jobId
-        ? (this.db
-            .prepare("SELECT * FROM jobs WHERE id = ? AND status = 'QUEUED' LIMIT 1")
-            .get(options.jobId) as Record<string, unknown> | undefined)
-        : (this.db
-            .prepare("SELECT * FROM jobs WHERE status = 'QUEUED' ORDER BY createdAt ASC LIMIT 1")
-            .get() as Record<string, unknown> | undefined);
+      const lockReason = this.getSetting('live_lock_reason');
+      const probeState = this.getSetting('probe_state');
+      const liveLocked =
+        (lockReason !== null && lockReason.length > 0) ||
+        probeState === 'RECONCILIATION_REQUIRED';
+
+      let row: Record<string, unknown> | undefined;
+      if (options.jobId) {
+        row = this.db
+          .prepare("SELECT * FROM jobs WHERE id = ? AND status = 'QUEUED' LIMIT 1")
+          .get(options.jobId) as Record<string, unknown> | undefined;
+        if (row && row.executionMode === 'live' && liveLocked) {
+          this.db.exec('COMMIT;');
+          return null;
+        }
+      } else if (liveLocked) {
+        // Never claim a live job while locked; mock jobs may still proceed.
+        row = this.db
+          .prepare(
+            "SELECT * FROM jobs WHERE status = 'QUEUED' AND executionMode = 'mock' ORDER BY createdAt ASC LIMIT 1"
+          )
+          .get() as Record<string, unknown> | undefined;
+      } else {
+        row = this.db
+          .prepare("SELECT * FROM jobs WHERE status = 'QUEUED' ORDER BY createdAt ASC LIMIT 1")
+          .get() as Record<string, unknown> | undefined;
+      }
+
       if (!row) {
         this.db.exec('COMMIT;');
         return null;

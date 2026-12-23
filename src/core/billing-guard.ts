@@ -38,6 +38,8 @@ export interface BillingEvaluateOptions {
   requestedLive: boolean;
   estimatedCostUsdCents?: number;
   existingReservationCents?: number;
+  existingReservationDayUtc?: string;
+  existingReservationMonthUtc?: string;
   probeState?: ProbeState;
   liveLockReason?: string | null;
 }
@@ -135,9 +137,15 @@ export class BillingGuard {
     const monthlyReserved =
       summary.monthlyReservedUsdCents + summary.monthlySpentUsdCents + summary.monthlyUncertainUsdCents;
 
-    const effectiveDailyReserved = Math.max(0, dailyReserved - ownReservation);
-    const effectiveMonthlyReserved = Math.max(0, monthlyReserved - ownReservation);
-    const effectiveDailyRequests = ownReservation > 0 ? Math.max(0, summary.dailyRequests - 1) : summary.dailyRequests;
+    // Only subtract this job's own reservation from a period if it actually lives in that period.
+    const ownDailyDeduction =
+      ownReservation > 0 && options.existingReservationDayUtc === dayUtc ? ownReservation : 0;
+    const ownMonthlyDeduction =
+      ownReservation > 0 && options.existingReservationMonthUtc === monthUtc ? ownReservation : 0;
+    const effectiveDailyReserved = Math.max(0, dailyReserved - ownDailyDeduction);
+    const effectiveMonthlyReserved = Math.max(0, monthlyReserved - ownMonthlyDeduction);
+    const effectiveDailyRequests =
+      ownDailyDeduction > 0 ? Math.max(0, summary.dailyRequests - 1) : summary.dailyRequests;
 
     if (!options.requestedLive || this.config.mode === 'mock') {
       return {

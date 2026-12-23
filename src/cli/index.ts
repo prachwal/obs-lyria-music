@@ -182,6 +182,15 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
         break;
       }
+      case 'reconcile': {
+        const targetState =
+          arg === 'FIRST_PROBE_PENDING' ? 'FIRST_PROBE_PENDING' : 'VERIFIED';
+        const note = process.argv.slice(4).join(' ').trim() || undefined;
+        app.service.reconcileLiveLock('cli-operator', targetState, note);
+        const health = await app.service.getHealth();
+        process.stdout.write(`${JSON.stringify(health.billing, null, 2)}\n`);
+        break;
+      }
       case 'mcp': {
         app.service.recoverAfterRestart();
         await startMcpStdioServer({ service: app.service, playback: app.playback });

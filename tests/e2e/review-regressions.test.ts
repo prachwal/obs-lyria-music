@@ -1,6 +1,7 @@
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockObsAdapter } from '../../src/adapters/obs/mock-obs-adapter.js';
 import { BillingGuard, hashKeyFingerprint } from '../../src/core/billing-guard.js';
@@ -389,5 +390,130 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
     expect(res?.status).toBe('READY');
     expect(store.getReservation(enq.job!.id)?.dayUtc).toBe('2027-01-01');
     expect(store.getReservation(enq.job!.id)?.monthUtc).toBe('2027-01');
+  });
+
+  it('does not subtract another period reservation when evaluating cross-period dispatch', () => {
+    const store = new SqliteStore(':memory:');
+    cleanups.push(() => store.close());
+    const config = parseConfig({
+      mode: 'live',
+      allowPaidGeneration: true,
+      billing: { maxDailyUsdCents: 10, maxMonthlyUsdCents: 100 }
+    });
+    // Existing reservation already consumed all 10 cents of 2027-01-01
+    store.enqueueWithBudget({
+      id: 'job_jan',
+      dedupKey: 'cli:jan',
+      source: 'cli',
+      actorId: 'op',
+      prompt: 'jan',
+      mode: 'vocal',
+      executionMode: 'live',
+      model: 'lyria-4',
+      dayUtc: '2027-01-01',
+      monthUtc: '2027-01',
+      amountUsdCents: 10,
+      maxPending: 5,
+      maxRequestsPerDay: 5,
+      maxDailyUsdCents: 10,
+      maxMonthlyUsdCents: 100,
+      now: '2027-01-01T00:00:30.000Z',
+      reserveBudget: true
+    });
+    const guard = new BillingGuard({
+      config,
+      env: { obsWsUrl: 'ws://127.0.0.1:4455', geminiApiKey: apiKey, geminiProjectId: projectId },
+      budgetRepo: store,
+      clock: () => new Date('2027-01-01T00:01:00.000Z'),
+      confirmationLoader: () => ({
+        projectId,
+        keyFingerprintSha256: hashKeyFingerprint(apiKey),
+        availableCreditUsdCents: 100,
+        observedAt: '2026-12-31T23:00:00.000Z',
+        expiresAt: '2027-01-01T12:00:00.000Z',
+        confirmedBy: 'owner'
+      })
+    });
+
+    // Job originally reserved on 2026-12-31 MUST NOT subtract 2027-01-01's 10 cents!
+    const decision = guard.evaluate({
+      requestedLive: true,
+      estimatedCostUsdCents: 10,
+      existingReservationCents: 10,
+      existingReservationDayUtc: '2026-12-31',
+      existingReservationMonthUtc: '2026-12',
+      probeState: 'VERIFIED'
+    });
+    expect(decision.allowed).toBe(false);
+    expect(decision.reasonCode).toBe('DAILY_LIMIT_EXCEEDED');
+  });
+
+  it('allows only one of two independent Node processes to claim queued work in SQLite', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'obs-lyria-mp-'));
+    const dbPath = join(dir, 'shared.sqlite');
+    const store = new SqliteStore(dbPath);
+    const now = '2026-12-23T12:00:00.000Z';
+    const base = {
+      source: 'cli' as const,
+      actorId: 'op',
+      prompt: 'race',
+      mode: 'vocal' as const,
+      executionMode: 'mock' as const,
+      model: 'lyria-4',
+      dayUtc: '2026-12-23',
+      monthUtc: '2026-12',
+      amountUsdCents: 0,
+      maxPending: 5,
+      maxRequestsPerDay: 10,
+      maxDailyUsdCents: 100,
+      maxMonthlyUsdCents: 1000,
+      now,
+      reserveBudget: false
+    };
+    store.enqueueWithBudget({ ...base, id: 'job_mp1', dedupKey: 'cli:mp1' });
+    store.enqueueWithBudget({ ...base, id: 'job_mp2', dedupKey: 'cli:mp2' });
+    store.close();
+
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const sqliteModuleUrl = new URL(
+      `file://${resolve('dist/storage/sqlite-store.js').replace(/\\/g, '/')}`
+    ).href;
+    const workerCode = `
+      import { SqliteStore } from ${JSON.stringify(sqliteModuleUrl)};
+      const store = new SqliteStore(${JSON.stringify(dbPath)});
+      const attemptId = 'att_' + process.argv[1];
+      let claimed = null;
+      for (let i = 0; i < 5; i++) {
+        try {
+          claimed = store.claimQueuedJob({ attemptId, now: ${JSON.stringify(now)} });
+          break;
+        } catch {
+          await new Promise(r => setTimeout(r, 15));
+        }
+      }
+      store.close();
+      process.stdout.write(JSON.stringify({ claimedId: claimed?.id ?? null }));
+    `;
+
+    const runWorker = (id: string) =>
+      new Promise<{ claimedId: string | null }>((res, rej) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', workerCode, id], {
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let out = '';
+        child.stdout.on('data', (chunk) => {
+          out += String(chunk);
+        });
+        child.on('error', rej);
+        child.on('close', (code) => {
+          if (code !== 0) rej(new Error(`Worker ${id} exited ${code}`));
+          else res(JSON.parse(out) as { claimedId: string | null });
+        });
+      });
+
+    const [r1, r2] = await Promise.all([runWorker('1'), runWorker('2')]);
+    const winners = [r1.claimedId, r2.claimedId].filter(Boolean);
+    expect(winners).toHaveLength(1);
   });
 });

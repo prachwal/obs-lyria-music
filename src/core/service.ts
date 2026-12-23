@@ -392,10 +392,13 @@ export class MusicService {
           );
         }
         // Re-check BillingGuard IMMEDIATELY before dispatch (TTL, lock, probe, key, project, balance).
+        // Pass the reservation's original period so we never subtract from a different day/month.
         const dispatchCheck = this.billingGuard.evaluate({
           requestedLive: true,
           estimatedCostUsdCents: reservation.amountUsdCents,
           existingReservationCents: reservation.amountUsdCents,
+          existingReservationDayUtc: reservation.dayUtc,
+          existingReservationMonthUtc: reservation.monthUtc,
           probeState: this.getProbeState(),
           liveLockReason: this.getLiveLockReason()
         });
@@ -436,6 +439,16 @@ export class MusicService {
         now: this.clock().toISOString()
       });
 
+      // Persist lock BEFORE transitioning job out of VALIDATING so no second worker
+      // can ever slip in between status release and lock activation.
+      if (
+        isLiveJob &&
+        this.config.billing.requireFirstProbeReconciliation &&
+        this.getProbeState() === 'FIRST_PROBE_PENDING'
+      ) {
+        this.lockLiveGeneration(`first_probe_awaiting_reconciliation:${claimed.id}`);
+      }
+
       const persisted = await this.audioStorage.persist(artifact, claimed.id);
       const ready = this.jobs.transition(claimed.id, 'READY', {
         path: persisted.absolutePath,
@@ -450,12 +463,6 @@ export class MusicService {
 
       if (isLiveJob) {
         this.budget.updateReservationStatus(claimed.id, 'SPENT', this.clock().toISOString());
-        if (
-          this.config.billing.requireFirstProbeReconciliation &&
-          this.getProbeState() === 'FIRST_PROBE_PENDING'
-        ) {
-          this.lockLiveGeneration(`first_probe_awaiting_reconciliation:${claimed.id}`);
-        }
       }
 
       this.logger.info('Job generated and validated', {
@@ -485,6 +492,12 @@ export class MusicService {
 
       const current = this.jobs.getById(claimed.id);
       if (current && (current.status === 'GENERATING' || current.status === 'VALIDATING')) {
+        // Set persistent global lock BEFORE transitioning job out of GENERATING/VALIDATING
+        // so another worker polling SQLite can never claim a live job in the gap.
+        if (isUncertain) {
+          this.lockLiveGeneration(`${errCode}:${claimed.id}`);
+        }
+
         const target = isUncertain ? 'UNCERTAIN' : 'FAILED';
         this.jobs.transition(claimed.id, target, {
           errorCode: errCode,
@@ -503,10 +516,6 @@ export class MusicService {
             isUncertain ? 'UNCERTAIN' : 'RELEASED',
             now
           );
-        }
-
-        if (isUncertain) {
-          this.lockLiveGeneration(`${errCode}:${claimed.id}`);
         }
       }
 
