@@ -256,6 +256,60 @@ export interface JobRepository {
     leaseExpiresAt: string;
     now: string;
   }): boolean;
+  recordDispatchIntent(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    now: string;
+  }): boolean;
+  completeGeneration(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    isLive: boolean;
+    lockReason?: string | null;
+    path: string;
+    sha256: string;
+    mime: string;
+    sizeBytes: number;
+    durationMs: number;
+    lyrics: string | null;
+    now: string;
+  }): JobRecord | null;
+  failGeneration(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    isLive: boolean;
+    errorCode: string;
+    note: string;
+    now: string;
+  }): JobRecord | null;
+  markUncertain(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    isLive: boolean;
+    errorCode: string;
+    note: string;
+    lockReason?: string | null;
+    now: string;
+  }): JobRecord | null;
+  recoverExpiredGenerationJobs(options: {
+    now: string;
+    activeLeaseMs: number;
+  }): string[];
+  acquirePlaybackLease(options: {
+    ownerId: string;
+    leaseExpiresAt: string;
+    now: string;
+  }): boolean;
+  renewPlaybackLease(options: {
+    ownerId: string;
+    leaseExpiresAt: string;
+    now: string;
+  }): boolean;
+  releasePlaybackLease(ownerId: string): void;
   reconcileTransaction(options: {
     actorId: string;
     nextProbeState: ProbeState;

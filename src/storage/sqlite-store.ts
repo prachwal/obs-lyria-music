@@ -429,16 +429,394 @@ export class SqliteStore implements JobRepository, BudgetRepository {
           WHERE id = ?
             AND workerId = ?
             AND fencingToken = ?
-            AND status IN ('GENERATING', 'VALIDATING')`
+            AND status IN ('GENERATING', 'VALIDATING')
+            AND (leaseExpiresAt IS NULL OR leaseExpiresAt > ?)`
       )
       .run(
         options.leaseExpiresAt,
         options.now,
         options.jobId,
         options.workerId,
-        options.fencingToken
+        options.fencingToken,
+        options.now
       );
     return Number(result.changes) === 1;
+  }
+
+  recordDispatchIntent(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    now: string;
+  }): boolean {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT id, status, workerId, fencingToken, leaseExpiresAt
+             FROM jobs WHERE id = ?`
+        )
+        .get(options.jobId) as Record<string, unknown> | undefined;
+      if (
+        !row ||
+        row.status !== 'GENERATING' ||
+        row.workerId !== options.workerId ||
+        Number(row.fencingToken) !== options.fencingToken ||
+        (typeof row.leaseExpiresAt === 'string' && row.leaseExpiresAt <= options.now)
+      ) {
+        this.db.exec('COMMIT;');
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, 'GENERATING', 'GENERATING', ?, NULL, ?)`
+        )
+        .run(
+          options.jobId,
+          options.now,
+          `dispatch_intent:${options.workerId}:fence=${options.fencingToken}`
+        );
+      this.db.exec('COMMIT;');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  completeGeneration(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    isLive: boolean;
+    lockReason?: string | null;
+    path: string;
+    sha256: string;
+    mime: string;
+    sizeBytes: number;
+    durationMs: number;
+    lyrics: string | null;
+    now: string;
+  }): JobRecord | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT id, status, workerId, fencingToken FROM jobs WHERE id = ?')
+        .get(options.jobId) as Record<string, unknown> | undefined;
+      if (
+        !row ||
+        row.status !== 'VALIDATING' ||
+        row.workerId !== options.workerId ||
+        Number(row.fencingToken) !== options.fencingToken
+      ) {
+        this.db.exec('COMMIT;');
+        return null;
+      }
+
+      if (options.isLive && options.lockReason) {
+        this.setSetting('live_lock_reason', options.lockReason);
+        this.setSetting('probe_state', 'RECONCILIATION_REQUIRED');
+      }
+
+      this.db
+        .prepare(
+          `UPDATE jobs
+              SET status = 'READY',
+                  updatedAt = ?,
+                  workerId = NULL,
+                  leaseExpiresAt = NULL,
+                  path = ?,
+                  sha256 = ?,
+                  mime = ?,
+                  sizeBytes = ?,
+                  durationMs = ?,
+                  lyrics = ?
+            WHERE id = ? AND workerId = ? AND fencingToken = ?`
+        )
+        .run(
+          options.now,
+          options.path,
+          options.sha256,
+          options.mime,
+          options.sizeBytes,
+          options.durationMs,
+          options.lyrics,
+          options.jobId,
+          options.workerId,
+          options.fencingToken
+        );
+
+      if (options.isLive) {
+        this.db
+          .prepare(
+            "UPDATE budget_reservations SET status = 'SPENT', updatedAt = ? WHERE jobId = ? AND status = 'RESERVED'"
+          )
+          .run(options.now, options.jobId);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, 'VALIDATING', 'READY', ?, NULL, 'Audio validated and persisted (atomic)')`
+        )
+        .run(options.jobId, options.now);
+
+      this.db.exec('COMMIT;');
+      return this.getById(options.jobId);
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  failGeneration(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    isLive: boolean;
+    errorCode: string;
+    note: string;
+    now: string;
+  }): JobRecord | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT id, status, workerId, fencingToken FROM jobs WHERE id = ?')
+        .get(options.jobId) as Record<string, unknown> | undefined;
+      if (
+        !row ||
+        (row.status !== 'GENERATING' && row.status !== 'VALIDATING') ||
+        row.workerId !== options.workerId ||
+        Number(row.fencingToken) !== options.fencingToken
+      ) {
+        this.db.exec('COMMIT;');
+        return null;
+      }
+
+      this.db
+        .prepare(
+          `UPDATE jobs
+              SET status = 'FAILED',
+                  errorCode = ?,
+                  updatedAt = ?,
+                  workerId = NULL,
+                  leaseExpiresAt = NULL
+            WHERE id = ? AND workerId = ? AND fencingToken = ?`
+        )
+        .run(options.errorCode, options.now, options.jobId, options.workerId, options.fencingToken);
+
+      if (options.isLive) {
+        this.db
+          .prepare(
+            "UPDATE budget_reservations SET status = 'RELEASED', updatedAt = ? WHERE jobId = ? AND status = 'RESERVED'"
+          )
+          .run(options.now, options.jobId);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, ?, 'FAILED', ?, ?, ?)`
+        )
+        .run(options.jobId, String(row.status), options.now, options.errorCode, options.note);
+
+      this.db.exec('COMMIT;');
+      return this.getById(options.jobId);
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  markUncertain(options: {
+    jobId: string;
+    workerId: string;
+    fencingToken: number;
+    isLive: boolean;
+    errorCode: string;
+    note: string;
+    lockReason?: string | null;
+    now: string;
+  }): JobRecord | null {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT id, status, workerId, fencingToken FROM jobs WHERE id = ?')
+        .get(options.jobId) as Record<string, unknown> | undefined;
+      if (
+        !row ||
+        (row.status !== 'GENERATING' && row.status !== 'VALIDATING') ||
+        row.workerId !== options.workerId ||
+        Number(row.fencingToken) !== options.fencingToken
+      ) {
+        this.db.exec('COMMIT;');
+        return null;
+      }
+
+      if (options.isLive) {
+        this.setSetting('live_lock_reason', options.lockReason ?? `${options.errorCode}:${options.jobId}`);
+        this.setSetting('probe_state', 'RECONCILIATION_REQUIRED');
+        this.db
+          .prepare(
+            "UPDATE budget_reservations SET status = 'UNCERTAIN', updatedAt = ? WHERE jobId = ? AND status = 'RESERVED'"
+          )
+          .run(options.now, options.jobId);
+      }
+
+      this.db
+        .prepare(
+          `UPDATE jobs
+              SET status = 'UNCERTAIN',
+                  errorCode = ?,
+                  updatedAt = ?,
+                  workerId = NULL,
+                  leaseExpiresAt = NULL
+            WHERE id = ? AND workerId = ? AND fencingToken = ?`
+        )
+        .run(options.errorCode, options.now, options.jobId, options.workerId, options.fencingToken);
+
+      this.db
+        .prepare(
+          `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+           VALUES (?, ?, 'UNCERTAIN', ?, ?, ?)`
+        )
+        .run(options.jobId, String(row.status), options.now, options.errorCode, options.note);
+
+      this.db.exec('COMMIT;');
+      return this.getById(options.jobId);
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  recoverExpiredGenerationJobs(options: { now: string; activeLeaseMs: number }): string[] {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const nowMs = Date.parse(options.now);
+      const rows = this.db
+        .prepare(
+          "SELECT id, status, executionMode, leaseExpiresAt, updatedAt, fencingToken FROM jobs WHERE status IN ('GENERATING', 'VALIDATING')"
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      const recovered: string[] = [];
+      for (const row of rows) {
+        const leaseExpMs = typeof row.leaseExpiresAt === 'string' ? Date.parse(row.leaseExpiresAt) : NaN;
+        const updatedMs = Date.parse(String(row.updatedAt));
+        const leaseActive = !Number.isNaN(leaseExpMs) && leaseExpMs > nowMs;
+        const fallbackActive =
+          Number.isNaN(leaseExpMs) &&
+          options.activeLeaseMs > 0 &&
+          !Number.isNaN(updatedMs) &&
+          nowMs - updatedMs < options.activeLeaseMs;
+        if (leaseActive || fallbackActive) {
+          continue;
+        }
+
+        const id = String(row.id);
+        const fromState = String(row.status);
+        const nextFence = Number(this.getSetting('next_fencing_token') ?? '0') + 1;
+        this.setSetting('next_fencing_token', String(nextFence));
+
+        if (row.executionMode === 'live') {
+          this.setSetting('live_lock_reason', `restart_interrupted:${id}`);
+          this.setSetting('probe_state', 'RECONCILIATION_REQUIRED');
+          this.db
+            .prepare(
+              "UPDATE budget_reservations SET status = 'UNCERTAIN', updatedAt = ? WHERE jobId = ? AND status = 'RESERVED'"
+            )
+            .run(options.now, id);
+        }
+
+        // Invalidate old worker's fencingToken and clear lease atomically.
+        this.db
+          .prepare(
+            `UPDATE jobs
+                SET status = 'UNCERTAIN',
+                    errorCode = 'RESTART_INTERRUPTED',
+                    workerId = NULL,
+                    leaseExpiresAt = NULL,
+                    fencingToken = ?,
+                    updatedAt = ?
+              WHERE id = ?`
+          )
+          .run(nextFence, options.now, id);
+
+        this.db
+          .prepare(
+            `INSERT INTO job_events (jobId, fromState, toState, timestamp, errorCode, note)
+             VALUES (?, ?, 'UNCERTAIN', ?, 'RESTART_INTERRUPTED', ?)`
+          )
+          .run(id, fromState, options.now, `Recovered expired lease; invalidated old fence -> ${nextFence}`);
+
+        recovered.push(id);
+      }
+
+      this.db.exec('COMMIT;');
+      return recovered;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  acquirePlaybackLease(options: { ownerId: string; leaseExpiresAt: string; now: string }): boolean {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const currentOwner = this.getSetting('playback_lease_owner');
+      const currentExp = this.getSetting('playback_lease_expires_at');
+      const active =
+        currentOwner &&
+        currentOwner.length > 0 &&
+        currentOwner !== options.ownerId &&
+        currentExp &&
+        currentExp > options.now;
+      if (active) {
+        this.db.exec('COMMIT;');
+        return false;
+      }
+      this.setSetting('playback_lease_owner', options.ownerId);
+      this.setSetting('playback_lease_expires_at', options.leaseExpiresAt);
+      this.db.exec('COMMIT;');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  renewPlaybackLease(options: { ownerId: string; leaseExpiresAt: string; now: string }): boolean {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const currentOwner = this.getSetting('playback_lease_owner');
+      if (currentOwner !== options.ownerId) {
+        this.db.exec('COMMIT;');
+        return false;
+      }
+      this.setSetting('playback_lease_expires_at', options.leaseExpiresAt);
+      this.db.exec('COMMIT;');
+      return true;
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
+
+  releasePlaybackLease(ownerId: string): void {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const currentOwner = this.getSetting('playback_lease_owner');
+      if (currentOwner === ownerId) {
+        this.setSetting('playback_lease_owner', '');
+        this.setSetting('playback_lease_expires_at', '');
+      }
+      this.db.exec('COMMIT;');
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
   }
 
   listUncertainReservations(): BudgetReservationRecord[] {

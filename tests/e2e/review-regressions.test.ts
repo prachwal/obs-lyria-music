@@ -542,7 +542,6 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
     // Fresh GENERATING job within lease window MUST NOT be interrupted
     const freshRecovery = service.recoverAfterRestart({ activeLeaseMs: 360_000 });
     expect(freshRecovery.uncertainJobs).toHaveLength(0);
-    expect(freshRecovery.skippedActiveJobs).toContain(jobId);
     expect(store.getById(jobId)?.status).toBe('GENERATING');
 
     // Once stale, recovery marks it UNCERTAIN and locks live generation
@@ -672,5 +671,110 @@ describe('P0 review regressions (#2, #4, #5, #7, #8, #11, #13)', () => {
     const r2 = service.recoverAfterRestart();
     expect(r2.uncertainJobs).toHaveLength(0);
     expect(store.getById(jobId)?.status).toBe('UNCERTAIN');
+  });
+
+  it('rejects stale fencing tokens on all atomic generation transitions and detects missing READY audio', async () => {
+    const nowRef = { current: new Date('2026-12-23T12:00:00.000Z') };
+    const { service, store } = setup({ nowRef });
+
+    const enq = await service.enqueueGeneration({
+      source: 'cli',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'fence test',
+      mode: 'vocal',
+      live: true
+    });
+    const jobId = enq.job!.id;
+    const claimed = store.claimQueuedJob({
+      jobId,
+      attemptId: 'att_fence',
+      workerId: 'w_real',
+      leaseExpiresAt: '2026-12-23T12:01:00.000Z',
+      now: nowRef.current.toISOString()
+    })!;
+
+    // Stale worker cannot record dispatch intent, fail, mark uncertain, or complete
+    expect(
+      store.recordDispatchIntent({
+        jobId,
+        workerId: 'w_stale',
+        fencingToken: claimed.fencingToken,
+        now: '2026-12-23T12:00:10.000Z'
+      })
+    ).toBe(false);
+    expect(
+      store.failGeneration({
+        jobId,
+        workerId: 'w_real',
+        fencingToken: claimed.fencingToken - 1,
+        isLive: true,
+        errorCode: 'PROVIDER_ERROR',
+        note: 'stale',
+        now: '2026-12-23T12:00:10.000Z'
+      })
+    ).toBeNull();
+    expect(
+      store.markUncertain({
+        jobId,
+        workerId: 'w_real',
+        fencingToken: claimed.fencingToken + 5,
+        isLive: true,
+        errorCode: 'PROVIDER_UNCERTAIN',
+        note: 'stale',
+        now: '2026-12-23T12:00:10.000Z'
+      })
+    ).toBeNull();
+
+    // Valid worker records dispatch intent and recovers invalidating fence
+    expect(
+      store.recordDispatchIntent({
+        jobId,
+        workerId: 'w_real',
+        fencingToken: claimed.fencingToken,
+        now: '2026-12-23T12:00:10.000Z'
+      })
+    ).toBe(true);
+    const recovered = store.recoverExpiredGenerationJobs({
+      now: '2026-12-23T12:05:00.000Z',
+      activeLeaseMs: 45_000
+    });
+    expect(recovered).toEqual([jobId]);
+    expect(store.getById(jobId)!.fencingToken).toBeGreaterThan(claimed.fencingToken);
+
+    // READY job with missing file is flagged in missingAudioJobs
+    const missingEnq = await service.enqueueGeneration({
+      source: 'mcp',
+      actorId: 'op',
+      roles: ['broadcaster'],
+      prompt: 'missing file',
+      mode: 'vocal',
+      live: false
+    });
+    const mId = missingEnq.job!.id;
+    store.transition(mId, 'GENERATING', { now: '2026-12-23T12:06:00.000Z' });
+    store.transition(mId, 'VALIDATING', { now: '2026-12-23T12:06:01.000Z' });
+    store.transition(mId, 'READY', {
+      path: join(tmpdir(), 'definitely-missing-audio-file-xyz.wav'),
+      sha256: 'a'.repeat(64),
+      now: '2026-12-23T12:06:02.000Z'
+    });
+    const rec = service.recoverAfterRestart();
+    expect(rec.missingAudioJobs).toContain(mId);
+    expect(store.getById(mId)?.status).toBe('FAILED');
+  });
+
+  it('prevents two owners from holding OBS playback lease simultaneously', () => {
+    const { store } = setup();
+    const now = '2026-12-23T12:00:00.000Z';
+    const exp = '2026-12-23T12:00:30.000Z';
+    expect(store.acquirePlaybackLease({ ownerId: 'p1', leaseExpiresAt: exp, now })).toBe(true);
+    expect(store.acquirePlaybackLease({ ownerId: 'p2', leaseExpiresAt: exp, now })).toBe(false);
+    expect(store.renewPlaybackLease({ ownerId: 'p2', leaseExpiresAt: exp, now })).toBe(false);
+    expect(store.renewPlaybackLease({ ownerId: 'p1', leaseExpiresAt: '2026-12-23T12:01:00.000Z', now })).toBe(true);
+    store.releasePlaybackLease('p2'); // ignored
+    expect(store.acquirePlaybackLease({ ownerId: 'p2', leaseExpiresAt: exp, now })).toBe(false);
+    store.releasePlaybackLease('p1');
+    expect(store.acquirePlaybackLease({ ownerId: 'p2', leaseExpiresAt: exp, now })).toBe(true);
   });
 });

@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import type { BillingGuard } from './billing-guard.js';
 import { utcDayKey, utcMonthKey } from './billing-guard.js';
 import { assertAuthorized, parseChatCommand, validatePrompt } from './command-parser.js';
@@ -65,6 +66,8 @@ export class MusicService {
 
   private paused = false;
   private activePlaybackJobId: string | null = null;
+  private playbackOwnerId = `player_${process.pid}_${randomUUID().slice(0, 8)}`;
+  private playbackHeartbeat: NodeJS.Timeout | null = null;
   private generating = false;
   private playing = false;
   private unsubscribeEnded?: () => void;
@@ -103,6 +106,11 @@ export class MusicService {
     this.unsubscribeEnded = undefined;
     this.activeAbortController?.abort();
     this.activeAbortController = null;
+    if (this.playbackHeartbeat) {
+      clearInterval(this.playbackHeartbeat);
+      this.playbackHeartbeat = null;
+    }
+    this.jobs.releasePlaybackLease(this.playbackOwnerId);
   }
 
   getProbeState(): ProbeState {
@@ -166,34 +174,46 @@ export class MusicService {
     const nowMs = nowDate.getTime();
     const now = nowDate.toISOString();
     const activeLeaseMs = options?.activeLeaseMs ?? 45_000;
-    const uncertainJobs: string[] = [];
     const skippedActiveJobs: string[] = [];
     const missingAudioJobs: string[] = [];
 
-    // Handle ALL non-terminal generation/validation states (GENERATING and VALIDATING).
-    for (const job of this.jobs.list({ statuses: ['GENERATING', 'VALIDATING'], limit: 50 })) {
-      const leaseExpMs = job.leaseExpiresAt ? Date.parse(job.leaseExpiresAt) : NaN;
-      const updatedMs = Date.parse(job.updatedAt);
-      const leaseActive = !Number.isNaN(leaseExpMs) && leaseExpMs > nowMs;
-      const fallbackActive =
-        Number.isNaN(leaseExpMs) && activeLeaseMs > 0 && !Number.isNaN(updatedMs) && nowMs - updatedMs < activeLeaseMs;
+    // Atomic recovery of expired GENERATING/VALIDATING jobs inside a single transaction.
+    // Re-verifies leaseExpiresAt inside BEGIN IMMEDIATE and invalidates old fencingToken.
+    const uncertainJobs = this.generating
+      ? []
+      : this.jobs.recoverExpiredGenerationJobs({ now, activeLeaseMs });
 
-      if (this.generating || leaseActive || fallbackActive) {
-        skippedActiveJobs.push(job.id);
+    // Verify existing READY audio files exist and match stored SHA-256.
+    for (const job of this.jobs.list({ statuses: ['READY'], limit: 200 })) {
+      if (!job.path || !existsSync(job.path)) {
+        this.jobs.transition(job.id, 'FAILED', {
+          errorCode: 'AUDIO_INVALID',
+          note: 'Audio file missing during recovery',
+          now
+        });
+        missingAudioJobs.push(job.id);
         continue;
       }
-
-      if (job.executionMode === 'live') {
-        this.lockLiveGeneration(`restart_interrupted:${job.id}`);
-        this.budget.updateReservationStatus(job.id, 'UNCERTAIN', now);
+      if (job.sha256) {
+        try {
+          const actualSha = createHash('sha256').update(readFileSync(job.path)).digest('hex');
+          if (actualSha !== job.sha256) {
+            this.jobs.transition(job.id, 'FAILED', {
+              errorCode: 'AUDIO_INVALID',
+              note: 'Audio SHA-256 mismatch during recovery',
+              now
+            });
+            missingAudioJobs.push(job.id);
+          }
+        } catch {
+          this.jobs.transition(job.id, 'FAILED', {
+            errorCode: 'AUDIO_INVALID',
+            note: 'Audio unreadable during recovery',
+            now
+          });
+          missingAudioJobs.push(job.id);
+        }
       }
-
-      this.jobs.transition(job.id, 'UNCERTAIN', {
-        errorCode: 'RESTART_INTERRUPTED',
-        note: `Interrupted during ${job.status}; manual billing check required.`,
-        now
-      });
-      uncertainJobs.push(job.id);
     }
 
     for (const job of this.jobs.list({ statuses: ['STARTING', 'PLAYING'], limit: 50 })) {
@@ -415,13 +435,16 @@ export class MusicService {
     const heartbeatTimer = setInterval(() => {
       try {
         const hbNow = this.clock();
-        this.jobs.renewJobLease({
+        const renewed = this.jobs.renewJobLease({
           jobId: claimed.id,
           workerId,
           fencingToken: claimed.fencingToken,
           leaseExpiresAt: new Date(hbNow.getTime() + leaseDurationMs).toISOString(),
           now: hbNow.toISOString()
         });
+        if (!renewed) {
+          controller.abort(new Error('Lease lost during generation'));
+        }
       } catch {
         // Best-effort heartbeat; failure will allow recovery once lease expires.
       }
@@ -499,6 +522,20 @@ export class MusicService {
             { status: 403 }
           );
         }
+        // Durable dispatch intent + fencing check immediately before external API call.
+        const intentOk = this.jobs.recordDispatchIntent({
+          jobId: claimed.id,
+          workerId,
+          fencingToken: claimed.fencingToken,
+          now: dispatchNow.toISOString()
+        });
+        if (!intentOk) {
+          throw new AppError(
+            'BILLING_BLOCKED',
+            'Lost worker lease/fencing token before paid API dispatch (fail-closed).',
+            { status: 409 }
+          );
+        }
         providerToUse = this.liveProvider;
         dispatchedToPaidProvider = true;
       }
@@ -521,30 +558,35 @@ export class MusicService {
         now: this.clock().toISOString()
       });
 
-      // Persist lock BEFORE transitioning job out of VALIDATING so no second worker
-      // can ever slip in between status release and lock activation.
-      if (
+      const lockAfterProbe =
         isLiveJob &&
         this.config.billing.requireFirstProbeReconciliation &&
         this.getProbeState() === 'FIRST_PROBE_PENDING'
-      ) {
-        this.lockLiveGeneration(`first_probe_awaiting_reconciliation:${claimed.id}`);
-      }
+          ? `first_probe_awaiting_reconciliation:${claimed.id}`
+          : null;
 
       const persisted = await this.audioStorage.persist(artifact, claimed.id);
-      const ready = this.jobs.transition(claimed.id, 'READY', {
+      const ready = this.jobs.completeGeneration({
+        jobId: claimed.id,
+        workerId,
+        fencingToken: claimed.fencingToken,
+        isLive: isLiveJob,
+        lockReason: lockAfterProbe,
         path: persisted.absolutePath,
         sha256: persisted.sha256,
         mime: persisted.mime,
         sizeBytes: persisted.sizeBytes,
         durationMs: persisted.durationMs,
         lyrics: artifact.optionalLyrics ?? null,
-        note: 'Audio validated and persisted',
         now: this.clock().toISOString()
       });
-
-      if (isLiveJob) {
-        this.budget.updateReservationStatus(claimed.id, 'SPENT', this.clock().toISOString());
+      if (!ready) {
+        this.logger.warn('Stale worker prevented from completing job', {
+          jobId: claimed.id,
+          workerId,
+          fencingToken: claimed.fencingToken
+        });
+        return this.jobs.getById(claimed.id);
       }
 
       this.logger.info('Job generated and validated', {
@@ -574,30 +616,29 @@ export class MusicService {
 
       const current = this.jobs.getById(claimed.id);
       if (current && (current.status === 'GENERATING' || current.status === 'VALIDATING')) {
-        // Set persistent global lock BEFORE transitioning job out of GENERATING/VALIDATING
-        // so another worker polling SQLite can never claim a live job in the gap.
         if (isUncertain) {
-          this.lockLiveGeneration(`${errCode}:${claimed.id}`);
-        }
-
-        const target = isUncertain ? 'UNCERTAIN' : 'FAILED';
-        this.jobs.transition(claimed.id, target, {
-          errorCode: errCode,
-          note: isUncertain
-            ? 'Paid outcome uncertain after dispatch; live worker locked'
-            : dispatchedToPaidProvider
-              ? 'Provider rejected request before billing'
-              : 'Blocked before dispatch',
-          now
-        });
-
-        const reservation = this.budget.getReservation(claimed.id);
-        if (reservation && reservation.status === 'RESERVED') {
-          this.budget.updateReservationStatus(
-            claimed.id,
-            isUncertain ? 'UNCERTAIN' : 'RELEASED',
+          this.jobs.markUncertain({
+            jobId: claimed.id,
+            workerId,
+            fencingToken: claimed.fencingToken,
+            isLive: isLiveJob,
+            errorCode: errCode,
+            note: 'Paid outcome uncertain after dispatch; live worker locked (atomic)',
+            lockReason: `${errCode}:${claimed.id}`,
             now
-          );
+          });
+        } else {
+          this.jobs.failGeneration({
+            jobId: claimed.id,
+            workerId,
+            fencingToken: claimed.fencingToken,
+            isLive: isLiveJob,
+            errorCode: errCode,
+            note: dispatchedToPaidProvider
+              ? 'Provider rejected request before billing (atomic)'
+              : 'Blocked before dispatch (atomic)',
+            now
+          });
         }
       }
 
@@ -652,6 +693,22 @@ export class MusicService {
     }
 
     this.playing = true;
+    const playbackLeaseMs = 30_000;
+    const pbNow = this.clock();
+    const gotPlaybackLease = this.jobs.acquirePlaybackLease({
+      ownerId: this.playbackOwnerId,
+      leaseExpiresAt: new Date(pbNow.getTime() + playbackLeaseMs).toISOString(),
+      now: pbNow.toISOString()
+    });
+    if (!gotPlaybackLease) {
+      this.playing = false;
+      throw new AppError(
+        'INVALID_STATE_TRANSITION',
+        'Inny proces aktualnie kontroluje odtwarzacz OBS (playback lease aktywny).',
+        { status: 409 }
+      );
+    }
+
     try {
       this.jobs.transition(job.id, 'STARTING', { now: this.clock().toISOString() });
       await this.playback.connect();
@@ -660,6 +717,17 @@ export class MusicService {
       await this.playback.setIconVisibility?.(true);
 
       this.activePlaybackJobId = job.id;
+      if (this.playbackHeartbeat) clearInterval(this.playbackHeartbeat);
+      this.playbackHeartbeat = setInterval(() => {
+        const hbNow = this.clock();
+        this.jobs.renewPlaybackLease({
+          ownerId: this.playbackOwnerId,
+          leaseExpiresAt: new Date(hbNow.getTime() + playbackLeaseMs).toISOString(),
+          now: hbNow.toISOString()
+        });
+      }, 10_000);
+      this.playbackHeartbeat.unref?.();
+
       const playing = this.jobs.transition(job.id, 'PLAYING', {
         note: 'Playback started in OBS',
         now: this.clock().toISOString()
@@ -668,6 +736,11 @@ export class MusicService {
       return playing;
     } catch (error) {
       this.activePlaybackJobId = null;
+      if (this.playbackHeartbeat) {
+        clearInterval(this.playbackHeartbeat);
+        this.playbackHeartbeat = null;
+      }
+      this.jobs.releasePlaybackLease(this.playbackOwnerId);
       const current = this.jobs.getById(job.id);
       if (current && current.status === 'STARTING') {
         this.jobs.transition(job.id, 'PAUSED', {
@@ -698,6 +771,11 @@ export class MusicService {
     }
     const jobId = this.activePlaybackJobId;
     this.activePlaybackJobId = null;
+    if (this.playbackHeartbeat) {
+      clearInterval(this.playbackHeartbeat);
+      this.playbackHeartbeat = null;
+    }
+    this.jobs.releasePlaybackLease(this.playbackOwnerId);
     const job = this.jobs.getById(jobId);
     if (job && job.status === 'PLAYING') {
       this.jobs.transition(job.id, event.reason === 'error' ? 'FAILED' : 'COMPLETED', {
