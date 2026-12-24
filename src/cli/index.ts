@@ -242,8 +242,20 @@ async function main(): Promise<void> {
             }
           })();
         }, 1000);
+        // Periodic idempotent recovery for expired leases and audio integrity (every 60s).
+        const recoveryInterval = setInterval(() => {
+          try {
+            app.service.recoverAfterRestart();
+          } catch (error) {
+            app.logger.warn('Periodic recovery error', {
+              error: error instanceof Error ? error.message : String(error)
+            });
+          }
+        }, 60_000);
+        recoveryInterval.unref?.();
         process.once('SIGINT', async () => {
           clearInterval(interval);
+          clearInterval(recoveryInterval);
           await app.chat?.stop();
           await app.overlayServer?.stop();
           app.service.dispose();

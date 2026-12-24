@@ -272,7 +272,7 @@ function createRestLyriaClient(options: {
           const errText = await res.text();
           safeErrorMsg = errText.slice(0, 400).replace(/AIza[0-9A-Za-z_-]+/g, '[REDACTED]');
         } catch {
-          safeErrorMsg = '';
+          // ignore body read error
         }
         const code = res.status >= 500 ? 'PROVIDER_UNCERTAIN' : 'PROVIDER_ERROR';
         throw new AppError(
